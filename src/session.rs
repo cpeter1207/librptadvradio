@@ -2585,8 +2585,16 @@ unsafe fn transmit_inner(
         }
     }
     let output_routes = [
-        (worker.output_a_route, worker.output_a_tone_gain, worker.output_a_tone_bias),
-        (worker.output_b_route, worker.output_b_tone_gain, worker.output_b_tone_bias),
+        (
+            worker.output_a_route,
+            worker.output_a_tone_gain,
+            worker.output_a_tone_bias,
+        ),
+        (
+            worker.output_b_route,
+            worker.output_b_tone_gain,
+            worker.output_b_tone_bias,
+        ),
     ];
     let mut overload = [false; 2];
     let mut ceiling = [1.0_f32; 2];
@@ -3647,8 +3655,8 @@ mod tests {
                     config.transmit.output_b_tone_gain = 1.0;
                     config.transmit.output_a_tone_bias = 0.25 * sign;
                     config.transmit.output_b_tone_bias = 0.25 * sign;
-                    let mut voice = [0.875, 0.4375, 0.625, 0.25]
-                        .map(|sample| sample * amplitude * sign);
+                    let mut voice =
+                        [0.875, 0.4375, 0.625, 0.25].map(|sample| sample * amplitude * sign);
                     let session = TestSession::prepared(
                         &config,
                         &SessionPorts {
