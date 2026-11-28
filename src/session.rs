@@ -577,6 +577,7 @@ enum OutputRoute {
     Tone,
     Composite,
     AuxiliaryVoice,
+    Speaker,
 }
 
 impl OutputRoute {
@@ -587,16 +588,29 @@ impl OutputRoute {
             2 => Ok(Self::Tone),
             3 => Ok(Self::Composite),
             4 => Ok(Self::AuxiliaryVoice),
+            6 => Ok(Self::Speaker),
             _ => Err(INVALID_ARGUMENT),
         }
     }
 
     fn voice(self) -> bool {
-        matches!(self, Self::Voice | Self::Composite | Self::AuxiliaryVoice)
+        matches!(
+            self,
+            Self::Voice | Self::Composite | Self::AuxiliaryVoice | Self::Speaker
+        )
     }
 
     fn tone(self) -> bool {
         matches!(self, Self::Tone | Self::Composite)
+    }
+
+    /// Speaker programme follows playout admission; RF routes keep their keyed spans.
+    fn admitted(self, keyed: bool, render_admitted: bool) -> bool {
+        if matches!(self, Self::Speaker) {
+            render_admitted
+        } else {
+            keyed
+        }
     }
 }
 
@@ -2596,6 +2610,7 @@ unsafe fn transmit_inner(
             worker.output_b_tone_bias,
         ),
     ];
+    let render_admitted = controls.render_admitted != 0;
     let mut overload = [false; 2];
     let mut ceiling = [1.0_f32; 2];
     // All programme for this callback is already available. Apply one safe
@@ -2603,13 +2618,13 @@ unsafe fn transmit_inner(
     // calibrated level. A normal callback needs no attenuation.
     for index in 0..count {
         let voice = worker.processed[index];
-        if worker.active[index] == 0 || voice == 0.0 {
+        if voice == 0.0 {
             continue;
         }
         let ctcss = worker.ctcss[index];
         let dcs = worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index];
         for (channel, (route, gain, bias)) in output_routes.into_iter().enumerate() {
-            if !route.voice() {
+            if !route.voice() || !route.admitted(worker.active[index] != 0, render_admitted) {
                 continue;
             }
             let tone = route_tone(route, ctcss, dcs, gain, bias);
@@ -2629,14 +2644,14 @@ unsafe fn transmit_inner(
 
     let output_slice = unsafe { slice::from_raw_parts_mut(output, count * 2) };
     for (index, stereo) in output_slice.chunks_exact_mut(2).enumerate() {
-        if worker.active[index] == 0 {
-            worker.output_voice_gain = [1.0; 2];
-            continue;
-        }
         let ctcss = worker.ctcss[index];
         let dcs = worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index];
         for (channel, (route, tone_gain, tone_bias)) in output_routes.into_iter().enumerate() {
             let gain = &mut worker.output_voice_gain[channel];
+            if !route.admitted(worker.active[index] != 0, render_admitted) {
+                *gain = 1.0;
+                continue;
+            }
             *gain = gain.min(ceiling[channel]);
             stereo[channel] = route_sample(
                 route,
@@ -3718,6 +3733,48 @@ mod tests {
         );
         let (peak, rms, rails) = measure(&[1.0, -1.0]);
         assert_eq!((peak, rms, rails), (1.0, 1.0, 2));
+    }
+
+    #[test]
+    fn speaker_programme_has_independent_admission_without_rf_ptt() {
+        let mut config = valid_config();
+        config.transmit.output_a_route = 6;
+        config.transmit.output_a_tone_bias = 0.75;
+        assert_eq!(create_result(&config), OK, "speaker programme must prepare");
+        let mut ring = TestRing::default();
+        let mut processor = TestProcessor {
+            gain: 2.0,
+            ..TestProcessor::default()
+        };
+        let ports = SessionPorts {
+            program_ring: ring_port(&mut ring),
+            transmit_program: test_port(&mut processor),
+            ..SessionPorts::default()
+        };
+        let session = TestSession::prepared(&config, &ports);
+        for (admitted, sample, expected) in [
+            (1, 0.125, 0.25),
+            (1, 0.5, 1.0),
+            (1, 1.0, TX_OVERLOAD_PEAK),
+            (0, 1.0, 0.0),
+            (1, -1.0, -TX_OVERLOAD_PEAK),
+            (1, 0.0, 0.0),
+        ] {
+            ring.sample = sample;
+            let controls = TransmitInput {
+                render_admitted: admitted,
+                ..TransmitInput::default()
+            };
+            let mut output = [9.0; 8];
+            let mut result = TransmitResult::default();
+            // SAFETY: the prepared session borrows live ports and complete disjoint spans.
+            assert_eq!(
+                unsafe { transmit(session.0, output.as_mut_ptr(), 4, &controls, &mut result) },
+                OK
+            );
+            assert!(output.chunks_exact(2).all(|frame| frame == [expected, 0.0]));
+            assert_eq!(result.logical_ptt, 0);
+        }
     }
 
     #[test]

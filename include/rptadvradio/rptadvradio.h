@@ -92,6 +92,7 @@ enum rptadv_radio_output_route {
   RPTADV_RADIO_OUTPUT_TONE = 2, /**< CTCSS/DCS only. */
   RPTADV_RADIO_OUTPUT_COMPOSITE = 3, /**< Program plus CTCSS/DCS. */
   RPTADV_RADIO_OUTPUT_AUXILIARY_VOICE = 4, /**< Auxiliary program route. */
+  RPTADV_RADIO_OUTPUT_SPEAKER = 6, /**< Admitted program without RF PTT or signaling tones. */
 };
 
 /** @brief Current transmitter-signaling phase. */
