@@ -310,6 +310,8 @@ impl Default for SessionPorts {
 const RECEIVE_TONE_OVERRIDE: u32 = 1;
 const RECEIVE_EXTERNAL_COR_VALID: u32 = 2;
 const RECEIVE_EXTERNAL_COR_PRESENT: u32 = 4;
+const RECEIVE_EXTERNAL_TONE_VALID: u32 = 8;
+const RECEIVE_EXTERNAL_TONE_PRESENT: u32 = 16;
 
 /// Hardware/control snapshots consumed by the receive worker.
 #[repr(C)]
@@ -554,6 +556,7 @@ struct TransmitWorker {
     output_a_tone_bias: f32,
     output_b_tone_gain: f32,
     output_b_tone_bias: f32,
+    output_voice_gain: [f32; 2],
     ctcss_tx: ctcss_client::Transmit,
     dcs: dcs_client::Transmit,
     test_tone: calibrated_test_tone::State,
@@ -991,6 +994,7 @@ fn subaudible_source(value: u32) -> Result<receive_qualification::SubaudibleSour
         3 => Ok(SubaudibleSource::Dsp),
         4 => Ok(SubaudibleSource::Parallel),
         5 => Ok(SubaudibleSource::ParallelInverted),
+        6 => Ok(SubaudibleSource::External),
         _ => Err(INVALID_ARGUMENT),
     }
 }
@@ -1422,6 +1426,7 @@ pub(crate) unsafe extern "C" fn create(
             output_a_tone_bias: config.transmit.output_a_tone_bias,
             output_b_tone_gain: config.transmit.output_b_tone_gain,
             output_b_tone_bias: config.transmit.output_b_tone_bias,
+            output_voice_gain: [1.0; 2],
             ctcss_tx,
             dcs,
             test_tone: calibrated_test_tone::State::default(),
@@ -1842,15 +1847,24 @@ unsafe fn receive_inner(
     }
     let (input_peak, input_rms, input_rails) = measure_channel(input, worker.receive_channel);
     let controls = unsafe { *controls };
-    if controls.subaudible_override
-        & !(RECEIVE_TONE_OVERRIDE | RECEIVE_EXTERNAL_COR_VALID | RECEIVE_EXTERNAL_COR_PRESENT)
-        != 0
-    {
+    let external_tone_selected =
+        worker.qualification.subaudible_source == receive_qualification::SubaudibleSource::External;
+    // Inputs may remain wired across a live transition to DSP or disabled decode.
+    // Only the selected qualifier consumes their freshness; other defined flags stay independent.
+    let allowed = RECEIVE_TONE_OVERRIDE
+        | RECEIVE_EXTERNAL_COR_VALID
+        | RECEIVE_EXTERNAL_COR_PRESENT
+        | RECEIVE_EXTERNAL_TONE_VALID
+        | RECEIVE_EXTERNAL_TONE_PRESENT;
+    if controls.subaudible_override & !allowed != 0 {
         return INVALID_ARGUMENT;
     }
     let external_cor = (controls.subaudible_override & RECEIVE_EXTERNAL_COR_VALID != 0)
         .then_some(controls.subaudible_override & RECEIVE_EXTERNAL_COR_PRESENT != 0);
+    let external_tone = (controls.subaudible_override & RECEIVE_EXTERNAL_TONE_VALID != 0)
+        .then_some(controls.subaudible_override & RECEIVE_EXTERNAL_TONE_PRESENT != 0);
     let snapshots_valid = snapshots_valid
+        && (!external_tone_selected || external_tone.is_some())
         && (worker.qualification.carrier_source != receive_qualification::CarrierSource::External
             || external_cor.is_some());
     let duration = session
@@ -1899,6 +1913,7 @@ unsafe fn receive_inner(
         &qualification,
         &receive_qualification::Inputs {
             external_carrier: external_cor,
+            external_subaudible: external_tone,
             hardware_carrier: controls.hardware_carrier != 0,
             parallel_carrier: controls.parallel_carrier != 0,
             dsp_carrier: detected.carrier_detect,
@@ -2354,6 +2369,17 @@ fn render_dcs(
     Ok(())
 }
 
+const TX_OVERLOAD_PEAK: f32 = 0.9;
+const TX_GAIN_RELEASE_STEP: f32 = 1.0 / (NATIVE_SAMPLE_RATE_HZ as f32 / 10.0);
+
+fn route_tone(route: OutputRoute, ctcss: f32, dcs: f32, gain: f32, bias: f32) -> f32 {
+    if route.tone() {
+        ctcss * gain + bias + dcs
+    } else {
+        0.0
+    }
+}
+
 fn route_sample(
     route: OutputRoute,
     voice: f32,
@@ -2366,9 +2392,7 @@ fn route_sample(
     if route.voice() {
         value += voice;
     }
-    if route.tone() {
-        value += ctcss * tone_gain + bias + dcs;
-    }
+    value += route_tone(route, ctcss, dcs, tone_gain, bias);
     value.clamp(-1.0, 1.0)
 }
 
@@ -2560,27 +2584,70 @@ unsafe fn transmit_inner(
             worker.active[start..start + span.frame_count as usize].fill(1);
         }
     }
-    let output_slice = unsafe { slice::from_raw_parts_mut(output, count * 2) };
-    for index in 0..count {
-        if worker.active[index] == 0 {
-            continue;
-        }
-        output_slice[index * 2] = route_sample(
+    let output_routes = [
+        (
             worker.output_a_route,
-            worker.processed[index],
-            worker.ctcss[index],
-            worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index],
             worker.output_a_tone_gain,
             worker.output_a_tone_bias,
-        );
-        output_slice[index * 2 + 1] = route_sample(
+        ),
+        (
             worker.output_b_route,
-            worker.processed[index],
-            worker.ctcss[index],
-            worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index],
             worker.output_b_tone_gain,
             worker.output_b_tone_bias,
-        );
+        ),
+    ];
+    let mut overload = [false; 2];
+    let mut ceiling = [1.0_f32; 2];
+    // All programme for this callback is already available. Apply one safe
+    // voice gain cap per channel, with the generated signaling left at its
+    // calibrated level. A normal callback needs no attenuation.
+    for index in 0..count {
+        let voice = worker.processed[index];
+        if worker.active[index] == 0 || voice == 0.0 {
+            continue;
+        }
+        let ctcss = worker.ctcss[index];
+        let dcs = worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index];
+        for (channel, (route, gain, bias)) in output_routes.into_iter().enumerate() {
+            if !route.voice() {
+                continue;
+            }
+            let tone = route_tone(route, ctcss, dcs, gain, bias);
+            let peak = (voice + tone).abs();
+            overload[channel] |= peak > 1.0;
+            if peak > TX_OVERLOAD_PEAK {
+                let available = (TX_OVERLOAD_PEAK - tone * voice.signum()).max(0.0);
+                ceiling[channel] = ceiling[channel].min(available / voice.abs());
+            }
+        }
+    }
+    for (ceiling, overload) in ceiling.iter_mut().zip(overload) {
+        if !overload {
+            *ceiling = 1.0;
+        }
+    }
+
+    let output_slice = unsafe { slice::from_raw_parts_mut(output, count * 2) };
+    for (index, stereo) in output_slice.chunks_exact_mut(2).enumerate() {
+        if worker.active[index] == 0 {
+            worker.output_voice_gain = [1.0; 2];
+            continue;
+        }
+        let ctcss = worker.ctcss[index];
+        let dcs = worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index];
+        for (channel, (route, tone_gain, tone_bias)) in output_routes.into_iter().enumerate() {
+            let gain = &mut worker.output_voice_gain[channel];
+            *gain = gain.min(ceiling[channel]);
+            stereo[channel] = route_sample(
+                route,
+                worker.processed[index] * *gain,
+                ctcss,
+                dcs,
+                tone_gain,
+                tone_bias,
+            );
+            *gain = (*gain + TX_GAIN_RELEASE_STEP).min(ceiling[channel]);
+        }
     }
     let first_sample = worker.sample_index;
     worker.sample_index = worker.sample_index.saturating_add(u64::from(frame_count));
@@ -3295,7 +3362,7 @@ mod tests {
             );
         }
         let invalid = ReceiveInput {
-            subaudible_override: 8,
+            subaudible_override: 32,
             ..ReceiveInput::default()
         };
         assert_eq!(
@@ -3312,6 +3379,67 @@ mod tests {
             INVALID_ARGUMENT
         );
         unsafe { destroy(session) };
+    }
+
+    #[test]
+    fn external_tone_requires_its_own_valid_snapshot_even_with_override() {
+        let mut config = valid_config();
+        config.qualification.carrier_source = 8;
+        config.qualification.subaudible_source = 6;
+        let session = TestSession::prepared(&config, &SessionPorts::default());
+        for (flags, expected) in [(24, 1), (0, 0), (16, 0), (1, 0), (8, 0), (9, 1)] {
+            let controls = ReceiveInput {
+                hardware_subaudible: 1,
+                parallel_subaudible: 1,
+                subaudible_override: flags,
+                ..Default::default()
+            };
+            let mut result = ReceiveResult::default();
+            // SAFETY: all spans belong to this test and the session is warmed.
+            assert_eq!(
+                unsafe {
+                    receive(
+                        session.0,
+                        [0.0; 8].as_ptr(),
+                        [0.0; 4].as_mut_ptr(),
+                        4,
+                        &controls,
+                        &mut result,
+                    )
+                },
+                OK
+            );
+            assert_eq!(result.receiver_keyed, expected, "flags {flags}");
+        }
+    }
+
+    #[test]
+    fn dormant_external_tone_levels_do_not_change_usb_or_dsp_qualification() {
+        let mut config = valid_config();
+        config.qualification.carrier_source = 8;
+        config.qualification.subaudible_source = 1;
+        let session = TestSession::prepared(&config, &SessionPorts::default());
+        let controls = ReceiveInput {
+            subaudible_override: 24,
+            hardware_subaudible: 0,
+            ..Default::default()
+        };
+        let mut result = ReceiveResult::default();
+        // SAFETY: owned warmed session and disjoint complete buffers.
+        assert_eq!(
+            unsafe {
+                receive(
+                    session.0,
+                    [0.0; 8].as_ptr(),
+                    [0.0; 4].as_mut_ptr(),
+                    4,
+                    &controls,
+                    &mut result,
+                )
+            },
+            OK
+        );
+        assert_eq!(result.receiver_keyed, 0);
     }
 
     #[test]
@@ -3492,6 +3620,81 @@ mod tests {
         assert_eq!(next, 4_800);
         assert!(publication_due(9_601, &mut next, 2_400));
         assert_eq!(next, 12_000);
+    }
+
+    #[test]
+    fn transmit_reserves_composite_headroom_without_shaving_voice_peaks() {
+        unsafe extern "C" fn voice_block(
+            context: *mut c_void,
+            _: *const f32,
+            output: *mut f32,
+            frame_count: u32,
+        ) -> c_int {
+            // The test retains this four-sample pattern for the entire prepared session.
+            let voice = unsafe { &*context.cast::<[f32; 4]>() };
+            let output = unsafe { slice::from_raw_parts_mut(output, frame_count as usize) };
+            for (sample, source) in output.iter_mut().zip(voice.iter().cycle()) {
+                *sample = *source;
+            }
+            OK
+        }
+
+        for dcs in [false, true] {
+            for sign in [-1.0, 1.0] {
+                for amplitude in [0.5, 1.0] {
+                    let mut config = valid_config();
+                    config.transmit.ctcss_transmit_enabled = u32::from(!dcs);
+                    config.transmit.default_ctcss_frequency_tenths_hz = 1_000;
+                    config.transmit.ctcss_peak = 0.0625;
+                    config.transmit.dcs_transmit_enabled = u32::from(dcs);
+                    config.transmit.dcs_code = 23;
+                    config.transmit.dcs_peak = 0.0625;
+                    config.transmit.output_a_route = 3;
+                    config.transmit.output_b_route = 2;
+                    config.transmit.output_a_tone_gain = 1.0;
+                    config.transmit.output_b_tone_gain = 1.0;
+                    config.transmit.output_a_tone_bias = 0.25 * sign;
+                    config.transmit.output_b_tone_bias = 0.25 * sign;
+                    let mut voice =
+                        [0.875, 0.4375, 0.625, 0.25].map(|sample| sample * amplitude * sign);
+                    let session = TestSession::prepared(
+                        &config,
+                        &SessionPorts {
+                            transmit_program: ProcessorPort {
+                                context: ptr::from_mut(&mut voice).cast(),
+                                process_f32: Some(voice_block),
+                                ..ProcessorPort::default()
+                            },
+                            ..SessionPorts::default()
+                        },
+                    );
+                    config.transmit.output_a_route = 2;
+                    let signaling_only = TestSession::prepared(&config, &SessionPorts::default());
+
+                    let (status, composite, result) = session.transmit(true);
+                    let (reference_status, tone, _) = signaling_only.transmit(true);
+                    assert_eq!((status, reference_status, result.logical_ptt), (OK, OK, 1));
+                    assert_eq!(result.program_peak, voice[0].abs());
+                    let first_gain = (composite[0] - tone[0]) / voice[0];
+                    if amplitude < 1.0 {
+                        assert!((first_gain - 1.0).abs() < 1.0e-6);
+                    } else {
+                        assert!((voice[0] + tone[0]).abs() > 1.0);
+                        assert!((0.0..1.0).contains(&first_gain));
+                    }
+                    for (index, input) in voice.into_iter().enumerate() {
+                        assert_eq!(composite[index * 2 + 1], tone[index * 2 + 1]);
+                        let actual = composite[index * 2];
+                        assert!(actual.abs() <= 1.0);
+                        assert!(
+                            (actual - (input * first_gain + tone[index * 2])).abs() < 1.0e-6,
+                            "a composite route must preserve voice shape below its actual tone reserve"
+                        );
+                    }
+                    assert_eq!(result.output_rail_samples, 0);
+                }
+            }
+        }
     }
 
     #[test]
@@ -4252,7 +4455,7 @@ mod tests {
             |c| c.receive.ctcss_decoder_gain = i32::MAX as f32,
             |c| c.receive.vox_threshold = i32::MAX,
             |c| c.qualification.carrier_source = 9,
-            |c| c.qualification.subaudible_source = 6,
+            |c| c.qualification.subaudible_source = 7,
             |c| c.qualification.subaudible_override = 2,
             |c| c.qualification.advanced_transport = 2,
             |c| c.qualification.radio_duplex = 2,
@@ -4296,7 +4499,7 @@ mod tests {
             destroy(ptr::null_mut());
         }
         for carrier in 0..=6 {
-            for subaudible in 0..=5 {
+            for subaudible in 0..=6 {
                 let mut config = valid_config();
                 config.qualification.carrier_source = carrier;
                 config.qualification.subaudible_source = subaudible;
