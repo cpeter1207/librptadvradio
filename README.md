@@ -27,6 +27,15 @@ the prepared program-ring port before native signaling and output routing.
 Normal DCS NRZ and the DCS turn-off sine use distinct prepared shaping ports so
 their established levels remain independent.
 
+From alpha14, prepared actuator-free stations use `RPTADV_RADIO_OUTPUT_SPEAKER` (route 6) for
+speaker channels. It renders the existing processed programme when playout is
+admitted, independently of logical PTT, and adds no CTCSS, DCS or tone bias.
+The station adapter disables physical key outputs, RF encode/tail and physical
+settle/blanking for this plan. Existing routes 0–4 keep their keyed-span policy;
+route 5 remains invalid. This additive selector keeps the ABI 5 record layouts,
+descriptor operations and SONAME unchanged. Use a matching header, adapter and
+renderer build: an older renderer rejects route 6 during setup.
+
 ABI 5 replaces earlier granular migration operations.
 Consumers must validate the descriptor and SONAME before creating a session.
 
