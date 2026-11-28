@@ -556,6 +556,7 @@ struct TransmitWorker {
     output_a_tone_bias: f32,
     output_b_tone_gain: f32,
     output_b_tone_bias: f32,
+    output_voice_gain: [f32; 2],
     ctcss_tx: ctcss_client::Transmit,
     dcs: dcs_client::Transmit,
     test_tone: calibrated_test_tone::State,
@@ -1425,6 +1426,7 @@ pub(crate) unsafe extern "C" fn create(
             output_a_tone_bias: config.transmit.output_a_tone_bias,
             output_b_tone_gain: config.transmit.output_b_tone_gain,
             output_b_tone_bias: config.transmit.output_b_tone_bias,
+            output_voice_gain: [1.0; 2],
             ctcss_tx,
             dcs,
             test_tone: calibrated_test_tone::State::default(),
@@ -2367,6 +2369,17 @@ fn render_dcs(
     Ok(())
 }
 
+const TX_OVERLOAD_PEAK: f32 = 0.9;
+const TX_GAIN_RELEASE_STEP: f32 = 1.0 / (NATIVE_SAMPLE_RATE_HZ as f32 / 10.0);
+
+fn route_tone(route: OutputRoute, ctcss: f32, dcs: f32, gain: f32, bias: f32) -> f32 {
+    if route.tone() {
+        ctcss * gain + bias + dcs
+    } else {
+        0.0
+    }
+}
+
 fn route_sample(
     route: OutputRoute,
     voice: f32,
@@ -2379,9 +2392,7 @@ fn route_sample(
     if route.voice() {
         value += voice;
     }
-    if route.tone() {
-        value += ctcss * tone_gain + bias + dcs;
-    }
+    value += route_tone(route, ctcss, dcs, tone_gain, bias);
     value.clamp(-1.0, 1.0)
 }
 
@@ -2573,27 +2584,62 @@ unsafe fn transmit_inner(
             worker.active[start..start + span.frame_count as usize].fill(1);
         }
     }
-    let output_slice = unsafe { slice::from_raw_parts_mut(output, count * 2) };
+    let output_routes = [
+        (worker.output_a_route, worker.output_a_tone_gain, worker.output_a_tone_bias),
+        (worker.output_b_route, worker.output_b_tone_gain, worker.output_b_tone_bias),
+    ];
+    let mut overload = [false; 2];
+    let mut ceiling = [1.0_f32; 2];
+    // All programme for this callback is already available. Apply one safe
+    // voice gain cap per channel, with the generated signaling left at its
+    // calibrated level. A normal callback needs no attenuation.
     for index in 0..count {
-        if worker.active[index] == 0 {
+        let voice = worker.processed[index];
+        if worker.active[index] == 0 || voice == 0.0 {
             continue;
         }
-        output_slice[index * 2] = route_sample(
-            worker.output_a_route,
-            worker.processed[index],
-            worker.ctcss[index],
-            worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index],
-            worker.output_a_tone_gain,
-            worker.output_a_tone_bias,
-        );
-        output_slice[index * 2 + 1] = route_sample(
-            worker.output_b_route,
-            worker.processed[index],
-            worker.ctcss[index],
-            worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index],
-            worker.output_b_tone_gain,
-            worker.output_b_tone_bias,
-        );
+        let ctcss = worker.ctcss[index];
+        let dcs = worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index];
+        for (channel, (route, gain, bias)) in output_routes.into_iter().enumerate() {
+            if !route.voice() {
+                continue;
+            }
+            let tone = route_tone(route, ctcss, dcs, gain, bias);
+            let peak = (voice + tone).abs();
+            overload[channel] |= peak > 1.0;
+            if peak > TX_OVERLOAD_PEAK {
+                let available = (TX_OVERLOAD_PEAK - tone * voice.signum()).max(0.0);
+                ceiling[channel] = ceiling[channel].min(available / voice.abs());
+            }
+        }
+    }
+    for (ceiling, overload) in ceiling.iter_mut().zip(overload) {
+        if !overload {
+            *ceiling = 1.0;
+        }
+    }
+
+    let output_slice = unsafe { slice::from_raw_parts_mut(output, count * 2) };
+    for (index, stereo) in output_slice.chunks_exact_mut(2).enumerate() {
+        if worker.active[index] == 0 {
+            worker.output_voice_gain = [1.0; 2];
+            continue;
+        }
+        let ctcss = worker.ctcss[index];
+        let dcs = worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index];
+        for (channel, (route, tone_gain, tone_bias)) in output_routes.into_iter().enumerate() {
+            let gain = &mut worker.output_voice_gain[channel];
+            *gain = gain.min(ceiling[channel]);
+            stereo[channel] = route_sample(
+                route,
+                worker.processed[index] * *gain,
+                ctcss,
+                dcs,
+                tone_gain,
+                tone_bias,
+            );
+            *gain = (*gain + TX_GAIN_RELEASE_STEP).min(ceiling[channel]);
+        }
     }
     let first_sample = worker.sample_index;
     worker.sample_index = worker.sample_index.saturating_add(u64::from(frame_count));
@@ -3566,6 +3612,81 @@ mod tests {
         assert_eq!(next, 4_800);
         assert!(publication_due(9_601, &mut next, 2_400));
         assert_eq!(next, 12_000);
+    }
+
+    #[test]
+    fn transmit_reserves_composite_headroom_without_shaving_voice_peaks() {
+        unsafe extern "C" fn voice_block(
+            context: *mut c_void,
+            _: *const f32,
+            output: *mut f32,
+            frame_count: u32,
+        ) -> c_int {
+            // The test retains this four-sample pattern for the entire prepared session.
+            let voice = unsafe { &*context.cast::<[f32; 4]>() };
+            let output = unsafe { slice::from_raw_parts_mut(output, frame_count as usize) };
+            for (sample, source) in output.iter_mut().zip(voice.iter().cycle()) {
+                *sample = *source;
+            }
+            OK
+        }
+
+        for dcs in [false, true] {
+            for sign in [-1.0, 1.0] {
+                for amplitude in [0.5, 1.0] {
+                    let mut config = valid_config();
+                    config.transmit.ctcss_transmit_enabled = u32::from(!dcs);
+                    config.transmit.default_ctcss_frequency_tenths_hz = 1_000;
+                    config.transmit.ctcss_peak = 0.0625;
+                    config.transmit.dcs_transmit_enabled = u32::from(dcs);
+                    config.transmit.dcs_code = 23;
+                    config.transmit.dcs_peak = 0.0625;
+                    config.transmit.output_a_route = 3;
+                    config.transmit.output_b_route = 2;
+                    config.transmit.output_a_tone_gain = 1.0;
+                    config.transmit.output_b_tone_gain = 1.0;
+                    config.transmit.output_a_tone_bias = 0.25 * sign;
+                    config.transmit.output_b_tone_bias = 0.25 * sign;
+                    let mut voice = [0.875, 0.4375, 0.625, 0.25]
+                        .map(|sample| sample * amplitude * sign);
+                    let session = TestSession::prepared(
+                        &config,
+                        &SessionPorts {
+                            transmit_program: ProcessorPort {
+                                context: ptr::from_mut(&mut voice).cast(),
+                                process_f32: Some(voice_block),
+                                ..ProcessorPort::default()
+                            },
+                            ..SessionPorts::default()
+                        },
+                    );
+                    config.transmit.output_a_route = 2;
+                    let signaling_only = TestSession::prepared(&config, &SessionPorts::default());
+
+                    let (status, composite, result) = session.transmit(true);
+                    let (reference_status, tone, _) = signaling_only.transmit(true);
+                    assert_eq!((status, reference_status, result.logical_ptt), (OK, OK, 1));
+                    assert_eq!(result.program_peak, voice[0].abs());
+                    let first_gain = (composite[0] - tone[0]) / voice[0];
+                    if amplitude < 1.0 {
+                        assert!((first_gain - 1.0).abs() < 1.0e-6);
+                    } else {
+                        assert!((voice[0] + tone[0]).abs() > 1.0);
+                        assert!((0.0..1.0).contains(&first_gain));
+                    }
+                    for (index, input) in voice.into_iter().enumerate() {
+                        assert_eq!(composite[index * 2 + 1], tone[index * 2 + 1]);
+                        let actual = composite[index * 2];
+                        assert!(actual.abs() <= 1.0);
+                        assert!(
+                            (actual - (input * first_gain + tone[index * 2])).abs() < 1.0e-6,
+                            "a composite route must preserve voice shape below its actual tone reserve"
+                        );
+                    }
+                    assert_eq!(result.output_rail_samples, 0);
+                }
+            }
+        }
     }
 
     #[test]
