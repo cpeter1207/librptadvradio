@@ -335,6 +335,9 @@ impl Active {
     }
 }
 #[cfg(test)]
+pub(crate) use tests::reject_allocation;
+
+#[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::{Policy, SpeechVad};
@@ -707,11 +710,28 @@ mod tests {
     thread_local! {
         static AUDIO_ACTIVE:Cell<bool>=const {Cell::new(false)};
         static AUDIO_ALLOCATIONS:Cell<usize>=const {Cell::new(0)};
+        static REJECTED_ALLOCATION_SIZE:Cell<Option<usize>>=const {Cell::new(None)};
     }
+
+    /// Reject an allocation of the specified size on this test thread.
+    pub(crate) fn reject_allocation<T>(size: usize, action: impl FnOnce() -> T) -> T {
+        struct Restore(Option<usize>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REJECTED_ALLOCATION_SIZE.with(|size| size.set(self.0));
+            }
+        }
+        let _restore = Restore(REJECTED_ALLOCATION_SIZE.with(|value| value.replace(Some(size))));
+        action()
+    }
+
     struct CheckedAllocator;
-    // SAFETY: Allocator operations delegate unchanged to System; thread-local counters do not allocate.
+    // SAFETY: Forward valid layouts to System except for the test thread's injected null return.
     unsafe impl GlobalAlloc for CheckedAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if REJECTED_ALLOCATION_SIZE.with(|value| value.get() == Some(layout.size())) {
+                return std::ptr::null_mut();
+            }
             AUDIO_ACTIVE.with(|active| {
                 if active.get() {
                     AUDIO_ALLOCATIONS.with(|count| count.set(count.get() + 1));

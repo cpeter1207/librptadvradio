@@ -1,5 +1,5 @@
 //! Callback-owned programme queue for physical transmitter settling.
-use super::voice_catch_up::{QueuedFrame, VoiceCatchUp};
+use super::voice_catch_up::{QueuedFrame, Subaudible, VoiceCatchUp};
 use std::collections::VecDeque;
 
 const FRAMES_PER_MS: usize = super::session::NATIVE_SAMPLE_RATE_HZ as usize / 1_000;
@@ -21,6 +21,8 @@ pub(crate) struct Block {
     pub hold: bool,
     /// Initial frames for which all physical audio channels must remain silent.
     pub mute_prefix: usize,
+    /// Tone state of the oldest queued programme, or of the live span when idle.
+    pub subaudible: Subaudible,
 }
 
 impl Playout {
@@ -42,6 +44,7 @@ impl Playout {
                 queued.push_back(QueuedFrame {
                     sample: 0.0,
                     tempo_locked: false,
+                    subaudible: Subaudible::NONE,
                 });
             }
             queued.clear();
@@ -77,24 +80,36 @@ impl Playout {
         physical: bool,
         admitted: bool,
         preserve_timing: bool,
+        subaudible: Subaudible,
     ) -> Block {
         let passthrough = Block {
             hold: false,
             mute_prefix: 0,
+            subaudible,
         };
         if self.settle_frames == 0 {
             return passthrough;
         }
-        if !admitted && !requested && !physical {
-            self.clear();
-            return passthrough;
-        }
-        if self.was_physical && !physical {
-            // Hardware fell before the queued burst finished. Never play its
-            // remaining audio during a later transmitter assertion.
+        if !physical && (self.was_physical || (!admitted && !requested)) {
+            // Hardware dropped or an inhibited request was canceled. Never
+            // play the abandoned audio during a later transmitter assertion.
             self.clear();
         }
-        if requested && admitted {
+        if !admitted {
+            // Remember actual PTT edges, but a held callback cannot deliver a
+            // DAC span or consume any of the queued programme or settle time.
+            self.was_physical = physical;
+            pcm.fill(0.0);
+            return Block {
+                hold: !self.queued.is_empty(),
+                mute_prefix: pcm.len(),
+                subaudible: self
+                    .queued
+                    .front()
+                    .map_or(subaudible, |frame| frame.subaudible),
+            };
+        }
+        if requested {
             self.awaiting_physical = true;
         }
         if !self.awaiting_physical {
@@ -110,14 +125,19 @@ impl Playout {
             }
             return passthrough;
         }
-        if requested && admitted {
+        if requested {
             let room = self.queued.capacity() - self.queued.len();
             self.queued
                 .extend(pcm.iter().copied().take(room).map(|sample| QueuedFrame {
                     sample,
                     tempo_locked: preserve_timing,
+                    subaudible,
                 }));
         }
+        let subaudible = self
+            .queued
+            .front()
+            .map_or(subaudible, |frame| frame.subaudible);
         if !physical {
             if requested {
                 self.wait_frames = 0;
@@ -131,6 +151,7 @@ impl Playout {
             return Block {
                 hold: !self.queued.is_empty(),
                 mute_prefix: pcm.len(),
+                subaudible,
             };
         }
         self.was_physical = true;
@@ -140,14 +161,19 @@ impl Playout {
         pcm[..mute_prefix].fill(0.0);
         // Physical settling applies to all programme. The catch-up may only
         // splice ordinary voice and must leave protected frames at unity tempo.
-        let excess = if requested && admitted { backlog } else { 0 };
+        let excess = if requested { backlog } else { 0 };
         let output = &mut pcm[mute_prefix..];
         self.catch_up.render(&mut self.queued, output, excess);
-        Block { hold, mute_prefix }
+        Block {
+            hold,
+            mute_prefix,
+            subaudible,
+        }
     }
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
 
@@ -155,23 +181,77 @@ mod tests {
     fn canceled_key_does_not_replay_the_abandoned_programme() {
         let mut playout = Playout::new(1, 48).unwrap();
         let mut pcm = [0.25; 48];
-        assert!(playout.render(&mut pcm, true, false, true, false).hold);
-        assert!(!playout.render(&mut pcm, false, false, false, false).hold);
+        assert!(
+            playout
+                .render(&mut pcm, true, false, true, false, Subaudible::NONE)
+                .hold
+        );
+        assert!(
+            !playout
+                .render(&mut pcm, false, false, false, false, Subaudible::NONE)
+                .hold
+        );
         pcm.fill(-0.25);
         assert_eq!(
             playout
-                .render(&mut pcm, true, true, true, false)
+                .render(&mut pcm, true, true, true, false, Subaudible::NONE)
                 .mute_prefix,
             48
         );
         pcm.fill(-0.25);
         assert_eq!(
             playout
-                .render(&mut pcm, true, true, true, false)
+                .render(&mut pcm, true, true, true, false, Subaudible::NONE)
                 .mute_prefix,
             0
         );
         assert_eq!(pcm, [-0.25; 48]);
+    }
+
+    #[test]
+    fn expired_prekey_wait_discards_audio_before_a_late_hardware_edge() {
+        let mut playout = Playout::new(1, FRAMES_PER_MS).unwrap();
+        let mut pcm = [0.25; FRAMES_PER_MS];
+        assert!(
+            playout
+                .render(&mut pcm, true, false, true, true, Subaudible::NONE)
+                .hold
+        );
+        assert!(
+            playout
+                .render(&mut pcm, true, false, false, true, Subaudible::NONE)
+                .hold
+        );
+        for waited in 1..=1_000 {
+            let block = playout.render(&mut pcm, false, false, true, false, Subaudible::NONE);
+            assert_eq!(pcm, [0.0; FRAMES_PER_MS]);
+            assert_eq!(block.hold, waited < 1_000);
+        }
+        let block = playout.render(&mut pcm, false, true, true, false, Subaudible::NONE);
+        assert!(!block.hold);
+        assert_eq!(block.mute_prefix, 0);
+        assert_eq!(pcm, [0.0; FRAMES_PER_MS]);
+    }
+
+    #[test]
+    fn physical_key_loss_drops_delayed_audio_instead_of_replaying_on_rekey() {
+        let mut playout = Playout::new(1, FRAMES_PER_MS).unwrap();
+        let mut pcm = [0.25; FRAMES_PER_MS];
+        assert!(
+            playout
+                .render(&mut pcm, true, true, true, true, Subaudible::NONE)
+                .hold
+        );
+        assert!(
+            !playout
+                .render(&mut pcm, false, false, true, false, Subaudible::NONE)
+                .hold
+        );
+        pcm.fill(-0.25);
+        let settling = playout.render(&mut pcm, true, true, true, true, Subaudible::NONE);
+        assert_eq!(settling.mute_prefix, FRAMES_PER_MS);
+        playout.render(&mut pcm, false, true, true, false, Subaudible::NONE);
+        assert_eq!(pcm, [-0.25; FRAMES_PER_MS]);
     }
 
     #[test]
@@ -182,7 +262,8 @@ mod tests {
         let mut output = Vec::new();
         for block in 0..200 {
             let mut pcm = if block == 20 { protected } else { [0.125; 480] };
-            let rendered = playout.render(&mut pcm, true, true, true, block == 20);
+            let rendered =
+                playout.render(&mut pcm, true, true, true, block == 20, Subaudible::NONE);
             assert_eq!(rendered.mute_prefix, if block < 6 { 480 } else { 0 });
             output.extend(pcm);
         }
@@ -207,7 +288,7 @@ mod tests {
             let mut pcm = [0.25; 480];
             assert_eq!(
                 playout
-                    .render(&mut pcm, true, true, true, false)
+                    .render(&mut pcm, true, true, true, false, Subaudible::NONE)
                     .mute_prefix,
                 block
             );
@@ -218,7 +299,7 @@ mod tests {
             let mut pcm = [-0.25; 480];
             assert_eq!(
                 playout
-                    .render(&mut pcm, true, true, true, false)
+                    .render(&mut pcm, true, true, true, false, Subaudible::NONE)
                     .mute_prefix,
                 0
             );

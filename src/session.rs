@@ -2541,6 +2541,11 @@ unsafe fn transmit_inner(
         controls.physical_ptt_applied != 0,
         controls.render_admitted != 0,
         ring.preserve_timing == 1,
+        crate::voice_catch_up::Subaudible {
+            // The ring validator bounds this to -1 and the CTCSS table indexes.
+            ctcss_decoded_index: ring.ctcss_decoded_index as i8,
+            dcs_valid: ring.dcs_valid != 0,
+        },
     );
     if unsafe {
         run_processor(
@@ -2565,11 +2570,11 @@ unsafe fn transmit_inner(
     let (program_peak, program_rms, program_rails) = measure(&worker.processed[..count]);
     let signaling = match worker.signaling.tick(transmit_signaling::Input {
         native_frame_count: frame_count,
-        tx_render_admitted: controls.render_admitted != 0 || playout.hold,
+        tx_render_admitted: controls.render_admitted != 0,
         external_ptt_request: controls.external_ptt_request != 0 || playout.hold,
         physical_ptt_applied: controls.physical_ptt_applied != 0,
-        decoded_ctcss: ring.ctcss_decoded_index,
-        dcs_valid: ring.dcs_valid != 0,
+        decoded_ctcss: i32::from(playout.subaudible.ctcss_decoded_index),
+        dcs_valid: playout.subaudible.dcs_valid,
         ctcss_inhibit: controls.ctcss_inhibit != 0,
         forced_ctcss_tenths_hz: controls.forced_ctcss_tenths_hz,
     }) {
@@ -4538,6 +4543,17 @@ mod tests {
         unsafe {
             (*ports.program_ring.context.cast::<TestRing>()).sample = 0.0;
         }
+        // A held callback has no DAC span, even after physical PTT is confirmed.
+        input.render_admitted = 0;
+        for _ in 0..4 {
+            assert_eq!(
+                unsafe { transmit(session, pcm.as_mut_ptr(), 16, &input, &mut result) },
+                OK
+            );
+            assert_eq!(result.logical_ptt, 1);
+            assert_eq!(pcm, [0.0; 32]);
+        }
+        input.render_admitted = 1;
         for _ in 0..3 {
             assert_eq!(
                 unsafe { transmit(session, pcm.as_mut_ptr(), 16, &input, &mut result) },
@@ -4566,6 +4582,118 @@ mod tests {
         }
         assert_eq!(result.logical_ptt, 0);
         unsafe { destroy(session) };
+    }
+
+    #[test]
+    fn transmit_settle_reuses_the_queued_programme_ctcss_selection() {
+        let mut config = valid_config();
+        config.transmit.tx_settle_time_ms = 1;
+        config.transmit.ctcss_transmit_enabled = 1;
+        config.transmit.default_ctcss_frequency_tenths_hz = 1_000;
+        config.transmit.mapped_ctcss_frequency_tenths_hz[4] = 1_230;
+        let mut ring = TestRing {
+            sample: 0.25,
+            result: ProgramRingResult {
+                ctcss_decoded_index: 4,
+                receiver_keyed: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ports = SessionPorts {
+            program_ring: ring_port(&mut ring),
+            ..Default::default()
+        };
+        let session = TestSession::prepared(&config, &ports);
+        let mut pcm = [0.0; 32];
+        let mut result = TransmitResult::default();
+        let mut input = TransmitInput {
+            external_ptt_request: 1,
+            render_admitted: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { transmit(session.0, pcm.as_mut_ptr(), 16, &input, &mut result) },
+            OK
+        );
+        assert_eq!(result.selected_ctcss_tenths_hz, 1_230);
+        assert_eq!(pcm, [0.0; 32]);
+
+        input.external_ptt_request = 0;
+        input.physical_ptt_applied = 1;
+        unsafe {
+            *ports.program_ring.context.cast::<TestRing>() = TestRing::default();
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                unsafe { transmit(session.0, pcm.as_mut_ptr(), 16, &input, &mut result) },
+                OK
+            );
+            assert_eq!(pcm, [0.0; 32]);
+        }
+        assert_eq!(
+            unsafe { transmit(session.0, pcm.as_mut_ptr(), 16, &input, &mut result) },
+            OK
+        );
+        assert_eq!(pcm, [0.25; 32]);
+        assert_eq!(result.selected_ctcss_tenths_hz, 1_230);
+    }
+
+    #[test]
+    fn transmit_settle_initialization_handles_queue_allocation_failure() {
+        let mut config = valid_config();
+        config.transmit.tx_settle_time_ms = 1;
+        let frames = 1_001 * (NATIVE_SAMPLE_RATE_HZ / 1_000) as usize
+            + config.maximum_transmit_frame_count as usize;
+        let queue_bytes = frames * size_of::<crate::voice_catch_up::QueuedFrame>();
+        assert_eq!(
+            crate::vad::reject_allocation(queue_bytes, || create_result(&config)),
+            INVALID_ARGUMENT
+        );
+    }
+
+    #[test]
+    fn transmit_settle_prepared_update_uses_the_new_delay() {
+        let mut config = valid_config();
+        let mut ring = TestRing {
+            sample: 0.25,
+            ..Default::default()
+        };
+        let ports = SessionPorts {
+            program_ring: ring_port(&mut ring),
+            ..Default::default()
+        };
+        let session = TestSession::prepared(&config, &ports);
+        config.generation_id += 1;
+        config.transmit.tx_settle_time_ms = 1;
+        let mut update = ptr::null_mut();
+        assert_eq!(
+            unsafe { prepare_update(&config, &SessionPorts::default(), &mut update) },
+            OK
+        );
+        assert_eq!(unsafe { apply_transmit_update(session.0, update) }, OK);
+        unsafe { destroy_update(update) };
+
+        let input = TransmitInput {
+            external_ptt_request: 1,
+            physical_ptt_applied: 1,
+            render_admitted: 1,
+            ..Default::default()
+        };
+        let mut pcm = [0.0; 32];
+        let mut result = TransmitResult::default();
+        for _ in 0..3 {
+            assert_eq!(
+                unsafe { transmit(session.0, pcm.as_mut_ptr(), 16, &input, &mut result) },
+                OK
+            );
+            assert_eq!(pcm, [0.0; 32]);
+        }
+        assert_eq!(
+            unsafe { transmit(session.0, pcm.as_mut_ptr(), 16, &input, &mut result) },
+            OK
+        );
+        assert_eq!(pcm, [0.25; 32]);
     }
 
     #[test]

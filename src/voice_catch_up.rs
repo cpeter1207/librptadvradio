@@ -12,12 +12,27 @@ const SEARCH_STEP: usize = 4;
 const FRAMES_PER_SKIP: usize = 20;
 const MAX_CREDIT: usize = MAX_SKIP * FRAMES_PER_SKIP;
 
+/// Receive subaudible state paired with one programme span.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) struct Subaudible {
+    pub ctcss_decoded_index: i8,
+    pub dcs_valid: bool,
+}
+
+impl Subaudible {
+    pub const NONE: Self = Self {
+        ctcss_decoded_index: -1,
+        dcs_valid: false,
+    };
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct QueuedFrame {
     /// Normalized programme audio.
     pub sample: f32,
     /// Protect the exact sample and its neighbors from any waveform splice.
     pub tempo_locked: bool,
+    pub subaudible: Subaudible,
 }
 
 struct Splice {
@@ -78,26 +93,24 @@ impl VoiceCatchUp {
                 };
                 if self.splice.is_none() {
                     let available = queue.len().saturating_sub(output_frames - played);
-                    self.start_splice(queue, excess_frames.min(available));
+                    self.start_splice(queue, excess_frames.min(available), frame.subaudible);
                 }
             }
 
             *out = frame.sample;
             let mut skip = 0;
             if let Some(splice) = &mut self.splice {
-                // Both windows and the entire source span between them were
-                // checked before this splice started.
-                if let Some(next) = queue.get(splice.skip).filter(|next| !next.tempo_locked) {
-                    let weight = splice.mixed as f32 / (FADE_FRAMES - 1) as f32;
-                    // Convex weights retain the original programme headroom.
-                    *out = frame.sample * (1.0 - weight) + next.sample * weight;
-                    splice.mixed += 1;
-                    if splice.mixed == FADE_FRAMES {
-                        skip = splice.skip;
-                        self.splice = None;
-                    }
-                } else {
-                    self.clear();
+                // The selected span covers both overlap windows. Between
+                // callbacks the caller may append frames, or clear the splice
+                // before discarding any frames from the queue.
+                let next = queue[splice.skip];
+                let weight = splice.mixed as f32 / (FADE_FRAMES - 1) as f32;
+                // Convex weights retain the original programme headroom.
+                *out = frame.sample * (1.0 - weight) + next.sample * weight;
+                splice.mixed += 1;
+                if splice.mixed == FADE_FRAMES {
+                    skip = splice.skip;
+                    self.splice = None;
                 }
             }
             queue.pop_front();
@@ -111,7 +124,12 @@ impl VoiceCatchUp {
         (played, discarded)
     }
 
-    fn start_splice(&mut self, queue: &VecDeque<QueuedFrame>, surplus: usize) {
+    fn start_splice(
+        &mut self,
+        queue: &VecDeque<QueuedFrame>,
+        surplus: usize,
+        subaudible: Subaudible,
+    ) {
         let requested = surplus.min(MAX_SKIP);
         if requested == 0 || self.credit < requested * FRAMES_PER_SKIP {
             return;
@@ -120,7 +138,7 @@ impl VoiceCatchUp {
         let unlocked = queue
             .iter()
             .take(requested + FADE_FRAMES)
-            .take_while(|frame| !frame.tempo_locked)
+            .take_while(|frame| !frame.tempo_locked && frame.subaudible == subaudible)
             .count();
         let maximum = unlocked.saturating_sub(FADE_FRAMES);
         if maximum < minimum {
@@ -174,6 +192,7 @@ fn aligned_skip(queue: &VecDeque<QueuedFrame>, minimum: usize, maximum: usize) -
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage, coverage(off))]
 mod tests {
     use super::*;
     use std::f32::consts::TAU;
@@ -184,6 +203,7 @@ mod tests {
         QueuedFrame {
             sample,
             tempo_locked: false,
+            subaudible: Subaudible::NONE,
         }
     }
 
@@ -191,11 +211,73 @@ mod tests {
         QueuedFrame {
             sample,
             tempo_locked: true,
+            subaudible: Subaudible::NONE,
         }
     }
 
     fn waveform(index: usize, period: usize) -> f32 {
         (TAU * (index % period) as f32 / period as f32).sin()
+    }
+
+    #[test]
+    fn catch_up_finishes_an_overlap_when_the_source_unkeys() {
+        let mut queued = VecDeque::from(vec![live(0.25); MIN_SKIP + FADE_FRAMES]);
+        let mut catch_up = VoiceCatchUp {
+            credit: MAX_CREDIT,
+            ..Default::default()
+        };
+        let mut first = [0.0; FADE_FRAMES / 2];
+        assert_eq!(
+            catch_up.render(&mut queued, &mut first, MIN_SKIP),
+            (first.len(), 0)
+        );
+        let mut last = [0.0; FADE_FRAMES / 2];
+        assert_eq!(
+            catch_up.render(&mut queued, &mut last, 0),
+            (last.len(), MIN_SKIP)
+        );
+        assert!(queued.is_empty());
+        assert!(first.iter().chain(&last).all(|sample| *sample == 0.25));
+    }
+
+    #[test]
+    fn catch_up_does_not_splice_across_a_tone_change_or_protected_span() {
+        let mut new_tone = live(-0.5);
+        new_tone.subaudible.ctcss_decoded_index = 4;
+        for incoming in [new_tone, locked(-0.5)] {
+            let mut queued: VecDeque<_> = std::iter::repeat_n(live(0.25), FADE_FRAMES)
+                .chain(std::iter::repeat_n(incoming, MAX_SKIP + FADE_FRAMES))
+                .collect();
+            let mut catch_up = VoiceCatchUp {
+                credit: MAX_CREDIT,
+                ..Default::default()
+            };
+            let mut first = [0.0; FADE_FRAMES];
+            assert_eq!(
+                catch_up.render(&mut queued, &mut first, MAX_SKIP),
+                (first.len(), 0)
+            );
+            assert_eq!(first, [0.25; FADE_FRAMES]);
+            assert_eq!(queued.front().unwrap().sample, incoming.sample);
+            assert_eq!(queued.front().unwrap().tempo_locked, incoming.tempo_locked);
+        }
+    }
+
+    #[test]
+    fn alignment_ranks_silence_in_both_overlap_windows() {
+        let minimum = MIN_SKIP;
+        let maximum = MAX_SKIP;
+        let mut queued = VecDeque::from(vec![live(0.0); maximum + FADE_FRAMES]);
+        assert_eq!(aligned_skip(&queued, minimum, maximum), maximum);
+        // For each orientation a silent window can't align to non-silence.
+        for frame in queued.iter_mut().take(FADE_FRAMES) {
+            frame.sample = 0.25;
+        }
+        assert_eq!(aligned_skip(&queued, minimum, maximum), maximum);
+        for (index, frame) in queued.iter_mut().enumerate() {
+            frame.sample = if index < minimum { 0.0 } else { 0.25 };
+        }
+        assert_eq!(aligned_skip(&queued, minimum, maximum), maximum);
     }
 
     #[test]
