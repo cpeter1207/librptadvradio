@@ -36,6 +36,13 @@ route 5 remains invalid. This additive selector keeps the ABI 5 record layouts,
 descriptor operations and SONAME unchanged. Use a matching header, adapter and
 renderer build: an older renderer rejects route 6 during setup.
 
+After physical PTT is confirmed, TX Settle buffers all programme until the
+configured interval elapses. The radio catches up on live voice using short,
+waveform-aligned overlaps at 48 kHz. Programme spans marked with
+`preserve_timing` keep their original samples and duration through the settle
+queue, including spans with both voice and telemetry. Consumers that send this
+marker must check `RPTADV_RADIO_FEATURE_PROGRAM_TIMING`.
+
 ABI 5 replaces earlier granular migration operations.
 Consumers must validate the descriptor and SONAME before creating a session.
 
@@ -94,3 +101,9 @@ Building requires Rust 1.87 or newer and `librptadv-samplerate-adapter-dev`
 the existing converter performs analysis conversion while programme PCM stays
 at 48 kHz. The C receive configuration uses `vad_mode`, `vad_hang_ms`
 (0 through 32767), and `vad_external_delay` (zero internal, one external).
+
+## License
+
+Project code is available under the GNU General Public License version 2 or, at
+your option, any later version. See [COPYING](COPYING) and the
+[Debian copyright notices](debian/copyright) for the bundled MIT notices.

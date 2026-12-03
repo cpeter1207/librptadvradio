@@ -119,6 +119,7 @@ pub(crate) struct ProgramRingResult {
     pub(crate) receiver_keyed: u32,
     pub(crate) ctcss_decoded_index: i32,
     pub(crate) dcs_valid: u32,
+    pub(crate) preserve_timing: u32,
 }
 
 impl Default for ProgramRingResult {
@@ -128,6 +129,7 @@ impl Default for ProgramRingResult {
             receiver_keyed: 0,
             ctcss_decoded_index: -1,
             dcs_valid: 0,
+            preserve_timing: 0,
         }
     }
 }
@@ -543,6 +545,7 @@ struct ReceiveWorker {
 struct TransmitWorker {
     ports: Ports,
     signaling: TransmitSignaling,
+    programme_delay: crate::transmit_playout::Playout,
     maximum_frames: usize,
     publication_interval_frames: u64,
     next_publication_frame: u64,
@@ -919,12 +922,15 @@ pub(crate) unsafe extern "C" fn apply_transmit_update(
         return INVALID_ARGUMENT;
     }
     let live = unsafe { &mut *session.transmit.get() };
-    let next = unsafe { &*update.candidate.transmit.get() };
+    let next = unsafe { &mut *update.candidate.transmit.get() };
     if let Err(error) = live.dcs.update_config_from(&next.dcs) {
         return error;
     }
     live.ports = next.ports;
     live.signaling.update_config_from(&next.signaling);
+    if !live.programme_delay.same_timing(&next.programme_delay) {
+        std::mem::swap(&mut live.programme_delay, &mut next.programme_delay);
+    }
     live.ctcss_peak = next.ctcss_peak;
     live.dcs_peak = next.dcs_peak;
     live.dcs_enabled = next.dcs_enabled;
@@ -1358,6 +1364,11 @@ pub(crate) unsafe extern "C" fn create(
         Err(error) => return error,
     };
     let tx_max = config.maximum_transmit_frame_count as usize;
+    let programme_delay =
+        match crate::transmit_playout::Playout::new(config.transmit.tx_settle_time_ms, tx_max) {
+            Ok(delay) => delay,
+            Err(_) => return INVALID_ARGUMENT,
+        };
     let mut dcs = match dcs_client::Transmit::new() {
         Ok(handle) => handle,
         Err(error) => return error,
@@ -1427,6 +1438,7 @@ pub(crate) unsafe extern "C" fn create(
         transmit: UnsafeCell::new(TransmitWorker {
             ports: processor_ports,
             signaling,
+            programme_delay,
             maximum_frames: tx_max,
             publication_interval_frames: publication_frames,
             next_publication_frame: publication_frames,
@@ -2519,9 +2531,17 @@ unsafe fn transmit_inner(
     }
     .is_err()
     {
+        worker.programme_delay.clear();
         provider_failure(session, false, worker.sample_index);
         return PROVIDER_FAILED;
     }
+    let playout = worker.programme_delay.render(
+        &mut worker.program[..count],
+        controls.external_ptt_request != 0,
+        controls.physical_ptt_applied != 0,
+        controls.render_admitted != 0,
+        ring.preserve_timing == 1,
+    );
     if unsafe {
         run_processor(
             worker.ports.transmit_program,
@@ -2531,6 +2551,7 @@ unsafe fn transmit_inner(
     }
     .is_err()
     {
+        worker.programme_delay.clear();
         provider_failure(session, false, worker.sample_index);
         return PROVIDER_FAILED;
     }
@@ -2544,8 +2565,8 @@ unsafe fn transmit_inner(
     let (program_peak, program_rms, program_rails) = measure(&worker.processed[..count]);
     let signaling = match worker.signaling.tick(transmit_signaling::Input {
         native_frame_count: frame_count,
-        tx_render_admitted: controls.render_admitted != 0,
-        external_ptt_request: controls.external_ptt_request != 0,
+        tx_render_admitted: controls.render_admitted != 0 || playout.hold,
+        external_ptt_request: controls.external_ptt_request != 0 || playout.hold,
         physical_ptt_applied: controls.physical_ptt_applied != 0,
         decoded_ctcss: ring.ctcss_decoded_index,
         dcs_valid: ring.dcs_valid != 0,
@@ -2616,7 +2637,7 @@ unsafe fn transmit_inner(
     // All programme for this callback is already available. Apply one safe
     // voice gain cap per channel, with the generated signaling left at its
     // calibrated level. A normal callback needs no attenuation.
-    for index in 0..count {
+    for index in playout.mute_prefix..count {
         let voice = worker.processed[index];
         if voice == 0.0 {
             continue;
@@ -2643,7 +2664,11 @@ unsafe fn transmit_inner(
     }
 
     let output_slice = unsafe { slice::from_raw_parts_mut(output, count * 2) };
-    for (index, stereo) in output_slice.chunks_exact_mut(2).enumerate() {
+    for (index, stereo) in output_slice
+        .chunks_exact_mut(2)
+        .enumerate()
+        .skip(playout.mute_prefix)
+    {
         let ctcss = worker.ctcss[index];
         let dcs = worker.dcs_normal_filtered[index] + worker.dcs_turnoff_filtered[index];
         for (channel, (route, tone_gain, tone_bias)) in output_routes.into_iter().enumerate() {
@@ -4477,6 +4502,70 @@ mod tests {
             render_f32: Some(test_ring),
             warm: None,
         }
+    }
+
+    #[test]
+    fn transmit_settle_preserves_a_short_programme_until_physical_key_has_settled() {
+        let mut config = valid_config();
+        config.transmit.tx_settle_time_ms = 1;
+        let mut ring = TestRing {
+            sample: 0.25,
+            ..Default::default()
+        };
+        let ports = SessionPorts {
+            program_ring: ring_port(&mut ring),
+            ..Default::default()
+        };
+        let mut session = ptr::null_mut();
+        assert_eq!(unsafe { create(&config, &ports, &mut session) }, OK);
+        assert_eq!(unsafe { warm(session) }, OK);
+        let mut pcm = [0.0; 32];
+        let mut result = TransmitResult::default();
+        let mut input = TransmitInput {
+            external_ptt_request: 1,
+            render_admitted: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            unsafe { transmit(session, pcm.as_mut_ptr(), 16, &input, &mut result) },
+            OK
+        );
+        assert_eq!(result.logical_ptt, 1);
+        assert_eq!(pcm, [0.0; 32]);
+
+        input.external_ptt_request = 0;
+        input.physical_ptt_applied = 1;
+        unsafe {
+            (*ports.program_ring.context.cast::<TestRing>()).sample = 0.0;
+        }
+        for _ in 0..3 {
+            assert_eq!(
+                unsafe { transmit(session, pcm.as_mut_ptr(), 16, &input, &mut result) },
+                OK
+            );
+            assert_eq!(result.logical_ptt, 1);
+            assert_eq!(pcm, [0.0; 32]);
+        }
+        assert_eq!(
+            unsafe { transmit(session, pcm.as_mut_ptr(), 16, &input, &mut result) },
+            OK
+        );
+        assert_eq!(result.logical_ptt, 1);
+        assert_eq!(pcm, [0.25; 32]);
+        // Ordinary transmitter finishing and receive-blanking timing still
+        // belongs to the existing signaling state machine.
+        for _ in 0..300 {
+            assert_eq!(
+                unsafe { transmit(session, pcm.as_mut_ptr(), 16, &input, &mut result) },
+                OK
+            );
+            assert_eq!(pcm, [0.0; 32]);
+            if result.logical_ptt == 0 {
+                break;
+            }
+        }
+        assert_eq!(result.logical_ptt, 0);
+        unsafe { destroy(session) };
     }
 
     #[test]
