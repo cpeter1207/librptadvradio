@@ -147,6 +147,7 @@ struct rptadv_radio_program_ring_result {
   uint32_t receiver_keyed; /**< Rendered span contains qualified local RX. */
   int32_t ctcss_decoded_index; /**< Aligned CTCSS table index or negative. */
   uint32_t dcs_valid; /**< Aligned configured DCS state. */
+  uint32_t preserve_timing; /**< Preserve the tempo of the entire rendered span. */
 };
 
 /** @brief Render exact mono F32 from the prepared program ring. */
@@ -583,10 +584,12 @@ struct rptadv_radio_descriptor {
   uint32_t qualification_features;
 };
 
-/** @brief Size needed to read qualification_features. */
+/** @brief Size needed to read the session feature flags. */
 #define RPTADV_RADIO_DESCRIPTOR_QUALIFICATION_MIN_SIZE (offsetof(struct rptadv_radio_descriptor, qualification_features) + sizeof(uint32_t))
 /** @brief Permits SUBAUDIBLE_EXTERNAL and its two independent receive flags. */
 #define RPTADV_RADIO_FEATURE_EXTERNAL_TONE UINT32_C(1)
+/** @brief The program ring supports protected-tempo markers for TX settling. */
+#define RPTADV_RADIO_FEATURE_PROGRAM_TIMING UINT32_C(2)
 
 /** @brief Required readable prefix for optional shared speech-analysis operations. */
 #define RPTADV_RADIO_DESCRIPTOR_SPEECH_ANALYSIS_MIN_SIZE \

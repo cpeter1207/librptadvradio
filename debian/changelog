@@ -1,3 +1,9 @@
+librptadvradio (0.1.0~alpha15-1) UNRELEASED; urgency=medium
+
+  * Preserve transmit telemetry timing and catch up live voice at the native clock.
+
+ -- rpt_advanced maintainers <rptadv@localhost>  Thu, 03 Dec 2026 12:00:00 -0600
+
 librptadvradio (0.1.0~alpha14-1) UNRELEASED; urgency=medium
 
   * Add the ABI 5 speaker output route for admitted programme while RF PTT is

@@ -8,10 +8,10 @@ Copyright: 2026 Chris Peterson
  2020-2024 Jan Teske
 Comment: The built shared object includes Earshot 1.2.2 and its MIT-licensed
  microfft implementation. Earshot is used under its MIT option.
-License: GPL-2.0-only and MIT
+License: GPL-2.0-or-later and MIT
  This program is free software: you can redistribute it and/or modify it under
  the terms of the GNU General Public License version 2 as published by the Free
- Software Foundation.
+ Software Foundation, or (at your option) any later version.
  .
  On Debian systems, the complete text of the GNU General Public License version
  2 can be found in /usr/share/common-licenses/GPL-2.

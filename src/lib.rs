@@ -34,11 +34,13 @@ mod signal_mode;
 mod speech_analysis;
 mod squelch_client;
 mod timer;
+mod transmit_playout;
 mod transmit_signaling;
 mod tx_complete;
 mod tx_cpu_saver;
 mod tx_finish;
 mod vad;
+mod voice_catch_up;
 
 #[cfg(test)]
 #[cfg_attr(coverage, coverage(off))]
@@ -180,7 +182,7 @@ static DESCRIPTOR: RadioDescriptor = RadioDescriptor {
     speech_analysis_reset: speech_analysis::reset,
     speech_analysis_destroy: speech_analysis::destroy,
     speech_analysis_create_configured: speech_analysis::create_configured,
-    qualification_features: 1,
+    qualification_features: 1 | 2,
 };
 
 /// Return the immutable ABI 5 whole-session function table.

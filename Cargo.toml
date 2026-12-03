@@ -1,9 +1,9 @@
 [package]
 name = "librptadvradio"
-version = "0.1.0-alpha.14"
+version = "0.1.0-alpha.15"
 edition = "2024"
 rust-version = "1.87"
-license = "GPL-2.0-only"
+license = "GPL-2.0-or-later"
 description = "Portable f32 radio-core ABI for rpt_advanced"
 repository = "https://github.com/cpeter1207/librptadvradio"
 publish = false
