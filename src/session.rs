@@ -270,6 +270,39 @@ pub(crate) struct SessionConfig {
     pub(crate) receive: ReceiveConfig,
     pub(crate) qualification: QualificationConfig,
     pub(crate) transmit: TransmitConfig,
+    /// Skip settling after an observed unkey interval shorter than this duration.
+    pub(crate) tx_settle_grace_ms: u64,
+}
+
+const SESSION_CONFIG_PREFIX_SIZE: usize = std::mem::offset_of!(SessionConfig, tx_settle_grace_ms);
+const DEFAULT_TX_SETTLE_GRACE_MS: u64 = 10_000;
+
+/// Copy the caller-sized session record, defaulting the optional settle grace tail.
+unsafe fn read_session_config(config: *const SessionConfig) -> Option<SessionConfig> {
+    if config.is_null() {
+        return None;
+    }
+    let supplied_size = unsafe { config.cast::<u32>().read_unaligned() } as usize;
+    if supplied_size < SESSION_CONFIG_PREFIX_SIZE {
+        return None;
+    }
+    if supplied_size >= size_of::<SessionConfig>() {
+        return Some(unsafe { config.read_unaligned() });
+    }
+    let mut result = SessionConfig {
+        tx_settle_grace_ms: DEFAULT_TX_SETTLE_GRACE_MS,
+        ..SessionConfig::default()
+    };
+    // The old ABI's complete prefix may be followed by no accessible tail.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            config.cast::<u8>(),
+            ptr::from_mut(&mut result).cast::<u8>(),
+            SESSION_CONFIG_PREFIX_SIZE,
+        );
+    }
+    result.struct_size = size_of::<SessionConfig>() as u32;
+    Some(result)
 }
 
 /// Borrowed prepared processing and ring objects for one session.
@@ -931,9 +964,7 @@ pub(crate) unsafe extern "C" fn apply_transmit_update(
     }
     live.ports = next.ports;
     live.signaling.update_config_from(&next.signaling);
-    if !live.programme_delay.same_timing(&next.programme_delay) {
-        std::mem::swap(&mut live.programme_delay, &mut next.programme_delay);
-    }
+    live.programme_delay.update_from(&mut next.programme_delay);
     live.ctcss_peak = next.ctcss_peak;
     live.dcs_peak = next.dcs_peak;
     live.dcs_enabled = next.dcs_enabled;
@@ -1189,10 +1220,10 @@ unsafe fn validated_profile(
     profile: *const crate::profile::Profile,
     capabilities: *const crate::profile::ProfileCapabilities,
 ) -> Result<(SessionConfig, crate::profile::ValidatedProfile), c_int> {
-    if !unsafe { record_fits(config) && record_fits(profile) && record_fits(capabilities) } {
+    if !unsafe { record_fits(profile) && record_fits(capabilities) } {
         return Err(INVALID_ARGUMENT);
     }
-    let config = unsafe { *config };
+    let config = unsafe { read_session_config(config) }.ok_or(INVALID_ARGUMENT)?;
     let selected = crate::profile::ValidatedProfile::new(
         unsafe { &*profile },
         unsafe { &*capabilities },
@@ -1297,10 +1328,11 @@ pub(crate) unsafe extern "C" fn create(
         return INVALID_ARGUMENT;
     }
     unsafe { output.write(ptr::null_mut()) };
-    let config = unsafe { &*config };
+    let Some(config) = (unsafe { read_session_config(config) }) else {
+        return INVALID_ARGUMENT;
+    };
     let ports = unsafe { &*ports };
-    if config.struct_size < size_of::<SessionConfig>() as u32
-        || ports.struct_size < size_of::<SessionPorts>() as u32
+    if ports.struct_size < size_of::<SessionPorts>() as u32
         || config.abi_version != ABI_VERSION
         || config.maximum_receive_frame_count == 0
         || config.receive.vad_mode > 2
@@ -1334,7 +1366,7 @@ pub(crate) unsafe extern "C" fn create(
         receive_cpu_saver,
         receive_ctcss_enabled,
         receive_dcs_enabled,
-    ) = match receive_config(config) {
+    ) = match receive_config(&config) {
         Ok(value) => value,
         Err(error) => return error,
     };
@@ -1373,11 +1405,14 @@ pub(crate) unsafe extern "C" fn create(
         Err(error) => return error,
     };
     let tx_max = config.maximum_transmit_frame_count as usize;
-    let programme_delay =
-        match crate::transmit_playout::Playout::new(config.transmit.tx_settle_time_ms, tx_max) {
-            Ok(delay) => delay,
-            Err(_) => return INVALID_ARGUMENT,
-        };
+    let programme_delay = match crate::transmit_playout::Playout::new(
+        config.transmit.tx_settle_time_ms,
+        config.tx_settle_grace_ms,
+        tx_max,
+    ) {
+        Ok(delay) => delay,
+        Err(_) => return INVALID_ARGUMENT,
+    };
     let mut dcs = match dcs_client::Transmit::new() {
         Ok(handle) => handle,
         Err(error) => return error,
@@ -4811,6 +4846,48 @@ mod tests {
             crate::vad::reject_allocation(queue_bytes, || create_result(&config)),
             INVALID_ARGUMENT
         );
+    }
+
+    #[test]
+    fn transmit_settle_grace_defaults_for_old_records_and_updates_live() {
+        let mut config = valid_config();
+        config.struct_size = SESSION_CONFIG_PREFIX_SIZE as u32;
+        config.transmit.tx_settle_time_ms = 1;
+        let mut ring = TestRing {
+            sample: 0.25,
+            ..Default::default()
+        };
+        let ports = SessionPorts {
+            program_ring: ring_port(&mut ring),
+            ..Default::default()
+        };
+        let session = TestSession::prepared(&config, &ports);
+        let (status, first, _) = session.transmit(true);
+        assert_eq!(status, OK);
+        assert_eq!(first, [0.0; 8]);
+        let (status, _, _) = session.transmit(false);
+        assert_eq!(status, OK);
+        let (status, quick_rekey, _) = session.transmit(true);
+        assert_eq!(status, OK);
+        assert_eq!(quick_rekey, [0.25; 8]);
+
+        config.struct_size = size_of::<SessionConfig>() as u32;
+        config.tx_settle_grace_ms = 0;
+        let mut update = ptr::null_mut();
+        assert_eq!(
+            unsafe { prepare_update(&config, &SessionPorts::default(), &mut update) },
+            OK
+        );
+        assert_eq!(unsafe { apply_transmit_update(session.0, update) }, OK);
+        unsafe { destroy_update(update) };
+        let (status, same_key, _) = session.transmit(true);
+        assert_eq!(status, OK);
+        assert_eq!(same_key, [0.25; 8]);
+        let (status, _, _) = session.transmit(false);
+        assert_eq!(status, OK);
+        let (status, delayed_rekey, _) = session.transmit(true);
+        assert_eq!(status, OK);
+        assert_eq!(delayed_rekey, [0.0; 8]);
     }
 
     #[test]

@@ -244,6 +244,7 @@ struct rptadv_radio_session_config {
   struct rptadv_radio_receive_config receive; /**< Detector policy. */
   struct rptadv_radio_qualification_config qualification; /**< RX gating. */
   struct rptadv_radio_transmit_config transmit; /**< TX policy. */
+  uint64_t tx_settle_grace_ms; /**< Skip settling below this unkeyed interval. Zero disables; absent defaults to 10000 ms. */
 };
 
 /**
@@ -590,6 +591,8 @@ struct rptadv_radio_descriptor {
 #define RPTADV_RADIO_FEATURE_EXTERNAL_TONE UINT32_C(1)
 /** @brief The program ring supports protected-tempo markers for TX settling. */
 #define RPTADV_RADIO_FEATURE_PROGRAM_TIMING UINT32_C(2)
+/** The session configuration accepts the sized TX settle grace tail. */
+#define RPTADV_RADIO_FEATURE_TX_SETTLE_GRACE UINT32_C(4)
 
 /** @brief Required readable prefix for optional shared speech-analysis operations. */
 #define RPTADV_RADIO_DESCRIPTOR_SPEECH_ANALYSIS_MIN_SIZE \
