@@ -196,8 +196,8 @@ struct rptadv_radio_qualification_config {
   uint32_t carrier_source; /**< enum rptadv_radio_carrier_source. */
   uint32_t subaudible_source; /**< enum rptadv_radio_subaudible_source. */
   uint32_t subaudible_override; /**< Admit carrier without tone. */
-  uint32_t advanced_transport; /**< Advanced full-rate transport active. */
-  uint32_t radio_duplex; /**< Permit receive during transmit. */
+  uint32_t advanced_transport; /**< Advanced full-rate transport metadata. */
+  uint32_t radio_duplex; /**< Physical duplex policy that permits receive during transmit. */
   uint32_t rx_on_delay_blocks; /**< Required 20 ms admission blocks. */
   uint32_t tx_off_delay_blocks; /**< Post-transmit 20 ms guard blocks. */
 };

@@ -855,6 +855,9 @@ pub(crate) unsafe extern "C" fn apply_receive_update(
         && old.dcs_code == new.dcs_code
         && old.dcs_inverted == new.dcs_inverted
         && live.qualification.carrier_source == next.qualification.carrier_source
+        && (old.ctcss_tone_mask.count_ones() != 1
+            || (live.qualification.subaudible_source == next.qualification.subaudible_source
+                && live.receive_channel == next.receive_channel))
     {
         live.detector.update_controls_from(&next.detector);
     } else {
@@ -1051,6 +1054,8 @@ fn receive_config(
     let ctcss_decoder_gain = q8_gain(rx.ctcss_decoder_gain)?;
     let vox_threshold = i16::try_from(rx.vox_threshold).map_err(|_| INVALID_ARGUMENT)?;
     let selected_carrier = carrier_source(config.qualification.carrier_source)?;
+    // Transport metadata remains validated at the ABI boundary. It cannot set RF duplex.
+    bool32(config.qualification.advanced_transport)?;
     if rx.squelch_open_level > MAX_SIGNED_PCM_LEVEL
         || rx.squelch_hysteresis > MAX_SIGNED_PCM_LEVEL
         || rx.vox_threshold < 0
@@ -1065,7 +1070,6 @@ fn receive_config(
         carrier_source: selected_carrier,
         subaudible_source: subaudible_source(config.qualification.subaudible_source)?,
         subaudible_override: bool32(config.qualification.subaudible_override)?,
-        advanced_transport: bool32(config.qualification.advanced_transport)?,
         radio_duplex: bool32(config.qualification.radio_duplex)?,
         rx_on_delay_frames: config.qualification.rx_on_delay_blocks,
         tx_off_delay_frames: config.qualification.tx_off_delay_blocks,
@@ -1335,10 +1339,15 @@ pub(crate) unsafe extern "C" fn create(
         Err(error) => return error,
     };
     // Setup above validates the only variable fields; profiles are built-in.
-    let detector = match receive_path::ReceivePath::new(receive_config) {
+    let mut detector = match receive_path::ReceivePath::new(receive_config) {
         Ok(detector) => detector,
         Err(error) => return error,
     };
+    if receive_ctcss_enabled
+        && qualification.subaudible_source == receive_qualification::SubaudibleSource::Dsp
+    {
+        detector.select_single_tone(config.receive.ctcss_tone_mask);
+    }
     let (signaling_config, transmit_dcs_enabled, output_a_route, output_b_route) =
         match transmit_config(config.transmit) {
             Ok(value) => value,
@@ -1909,18 +1918,24 @@ unsafe fn receive_inner(
             qualification.carrier_source = receive_qualification::CarrierSource::Ignore;
         }
     }
+    let tx_ptt = session.shared.logical_ptt.load(Ordering::Acquire);
+    // Do not let our own RF seed single-tone evidence carried into the next RX burst.
+    let ctcss_carrier = if worker.detector.has_single_tone()
+        && (!snapshots_valid || qualification.transmit_inhibits_receive(tx_ptt))
+    {
+        Some(false)
+    } else {
+        receive_qualification::external_carrier(
+            qualification.carrier_source,
+            controls.hardware_carrier != 0,
+            controls.parallel_carrier != 0,
+            external_cor,
+        )
+    };
     // Count and finite PCM were checked above; detector state is session-owned.
     let detected = worker
         .detector
-        .process_with_carrier(
-            input,
-            receive_qualification::external_carrier(
-                qualification.carrier_source,
-                controls.hardware_carrier != 0,
-                controls.parallel_carrier != 0,
-                external_cor,
-            ),
-        )
+        .process_with_carrier(input, ctcss_carrier)
         .expect("validated session receiver span");
     let signal_mode = if worker.dcs_enabled {
         receive_qualification::SignalMode::Dcs
@@ -1929,7 +1944,6 @@ unsafe fn receive_inner(
     } else {
         receive_qualification::SignalMode::None
     };
-    let tx_ptt = session.shared.logical_ptt.load(Ordering::Acquire);
     qualification.subaudible_override |= controls.subaudible_override & RECEIVE_TONE_OVERRIDE != 0;
     if !snapshots_valid {
         qualification.carrier_source = receive_qualification::CarrierSource::Ignore;
@@ -2138,6 +2152,10 @@ unsafe fn receive_inner(
         {
             return receive_provider_failure(session, worker);
         }
+    }
+    if qualification.transmit_inhibits_receive(tx_ptt) {
+        // Per-sample DSP noise gating and filter tails cannot leak past the duplex gate.
+        worker.work_b[..count].fill(0.0);
     }
     unsafe { ptr::copy_nonoverlapping(worker.work_b.as_ptr(), output, count) };
 
@@ -3062,6 +3080,38 @@ mod tests {
                 ..TransmitConfig::default()
             },
             ..SessionConfig::default()
+        }
+    }
+
+    #[test]
+    fn advanced_transport_respects_physical_duplex_while_keyed() {
+        for full_duplex in [false, true] {
+            let mut config = valid_config();
+            config.qualification.advanced_transport = 1;
+            config.qualification.radio_duplex = u32::from(full_duplex);
+            config.qualification.tx_off_delay_blocks = 1;
+            let session = TestSession::prepared(&config, &SessionPorts::default());
+            for _ in 0..240 {
+                session.receive(true);
+            }
+            assert_eq!(session.receive(true).2.receiver_keyed, 1);
+            assert_eq!(session.transmit(true).2.logical_ptt, 1);
+
+            let (status, pcm, result) = session.receive(true);
+            assert_eq!(status, OK);
+            assert_eq!(result.input_peak, 0.25);
+            assert_eq!(result.carrier_active, u32::from(full_duplex));
+            assert_eq!(result.raw_receiver_keyed, u32::from(full_duplex));
+            assert_eq!(result.receiver_keyed, u32::from(full_duplex));
+            assert_eq!(pcm, [if full_duplex { 0.25 } else { 0.0 }; 4]);
+
+            if !full_duplex {
+                assert!((0..3_000).any(|_| session.transmit(false).2.logical_ptt == 0));
+                for _ in 0..239 {
+                    assert_eq!(session.receive(true).2.receiver_keyed, 0);
+                }
+                assert_eq!(session.receive(true).2.receiver_keyed, 1);
+            }
         }
     }
 
@@ -4150,6 +4200,116 @@ mod tests {
             assert_eq!(actual, expected);
         }
         assert!(differs_from_old);
+    }
+
+    #[test]
+    fn singleton_dsp_ctcss_keeps_qualified_voice_and_keypad_and_releases_cleanly() {
+        const FRAMES: usize = 960;
+        use std::f64::consts::TAU;
+
+        let mut config = valid_config();
+        config.maximum_receive_frame_count = FRAMES as u32;
+        config.receive.ctcss_enabled = 1;
+        config.receive.ctcss_tone_mask = 1 << 11;
+        config.receive.ctcss_decoder_gain = 10.0_f32.powf(36.0 / 20.0);
+        config.receive.ctcss_relax = 1;
+        config.qualification.carrier_source = 3;
+        config.qualification.subaudible_source = 3;
+        config.qualification.radio_duplex = 0;
+        let session = TestSession::prepared(&config, &SessionPorts::default());
+        let mut sample_index = 0;
+        let mut process = |carrier: bool, tone_hz: f64, phase: f64, add: [f64; 2], ramp: bool| {
+            let capture: [f32; FRAMES * 2] = std::array::from_fn(|channel| {
+                let frame = channel / 2;
+                let time = (sample_index + frame) as f64 / 48_000.0;
+                let phase = if ramp && frame < FRAMES / 2 {
+                    0.0
+                } else {
+                    phase
+                };
+                let tone = 0.0034 * (TAU * tone_hz * time + phase).sin();
+                let interference = 0.21 * add.map(|hz| (TAU * hz * time).sin()).iter().sum::<f64>();
+                let envelope = if ramp {
+                    0.5 - 0.5 * (0.5 * TAU * frame as f64 / FRAMES as f64).cos()
+                } else {
+                    1.0
+                };
+                (tone + interference * envelope) as f32
+            });
+            sample_index += FRAMES;
+            let mut output = [0.0; FRAMES];
+            let mut result = ReceiveResult::default();
+            let controls = ReceiveInput {
+                hardware_carrier: u32::from(carrier),
+                ..Default::default()
+            };
+            assert_eq!(
+                unsafe {
+                    receive(
+                        session.0,
+                        capture.as_ptr(),
+                        output.as_mut_ptr(),
+                        FRAMES as u32,
+                        &controls,
+                        &mut result,
+                    )
+                },
+                OK
+            );
+            result
+        };
+        let mut quiet = ReceiveResult::default();
+        for _ in 0..40 {
+            quiet = process(true, 100.0, 0.0, [0.0; 2], false);
+        }
+        assert_eq!(quiet.ctcss_decoded_index, 11);
+        assert!((2300.0..=2500.0).contains(&(quiet.ctcss_decoder_peak * 32_768.0)));
+        for pair in [[153.7, 269.1], [941.0, 1209.0]] {
+            for tick in 0..25 {
+                let result = process(true, 100.0, 0.0, pair, tick == 0);
+                assert_eq!((result.carrier_active, result.receiver_keyed), (1, 1));
+            }
+            for _ in 0..25 {
+                process(true, 100.0, 0.0, [0.0; 2], false);
+            }
+        }
+        process(true, 100.0, TAU / 3.0, [0.0; 2], true);
+        let reversed = process(true, 100.0, TAU / 3.0, [0.0; 2], false);
+        assert_eq!((reversed.carrier_active, reversed.receiver_keyed), (1, 0));
+        let released = process(false, 100.0, TAU / 3.0, [0.0; 2], false);
+        assert_eq!((released.carrier_active, released.receiver_keyed), (0, 0));
+        for _ in 0..40 {
+            let wrong = process(true, 97.4, 0.0, [0.0; 2], false);
+            assert_eq!(wrong.ctcss_decoded_index, -1);
+        }
+        process(false, 0.0, 0.0, [0.0; 2], false);
+        for _ in 0..40 {
+            quiet = process(true, 100.0, 0.0, [0.0; 2], false);
+        }
+        assert_eq!(quiet.ctcss_decoded_index, 11);
+        for _ in 0..3 {
+            quiet = process(true, 55.0, 0.0, [0.0; 2], false);
+        }
+        assert_eq!((quiet.carrier_active, quiet.receiver_keyed), (1, 0));
+        for _ in 0..25 {
+            let suppressed = process(true, 100.0, 0.0, [0.0; 2], false);
+            assert_eq!(suppressed.ctcss_decoded_index, -1);
+        }
+        process(false, 0.0, 0.0, [0.0; 2], false);
+        session.transmit(true);
+        for _ in 0..40 {
+            let own_transmit = process(true, 100.0, 0.0, [0.0; 2], false);
+            assert_eq!(own_transmit.ctcss_decoded_index, -1);
+        }
+        session.transmit(false);
+        let post_transmit = process(true, 100.0, 0.0, [0.0; 2], false);
+        assert_eq!(
+            (
+                post_transmit.ctcss_decoded_index,
+                post_transmit.receiver_keyed
+            ),
+            (-1, 0)
+        );
     }
 
     #[test]

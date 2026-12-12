@@ -245,6 +245,7 @@ pub struct ReceivePath {
     vox_envelope_state: envelope_meter::State,
     measurement_state: envelope_meter::State,
     ctcss_state: ctcss_client::Receive,
+    single_tone: Option<crate::ctcss_single::SingleTone>,
     dcs_state: dcs_client::Receive,
     native_work: Vec<f32>,
     baseband: Vec<f32>,
@@ -273,6 +274,15 @@ pub struct ReceivePath {
 }
 
 impl ReceivePath {
+    /// Select unclipped evidence for a station that qualifies one DSP tone.
+    pub(crate) fn select_single_tone(&mut self, tone_mask: u64) {
+        self.single_tone = crate::ctcss_single::SingleTone::new(tone_mask);
+    }
+
+    pub(crate) fn has_single_tone(&self) -> bool {
+        self.single_tone.is_some()
+    }
+
     /// Apply validated scalar detector controls without clearing stream history.
     /// The session checks unchanged detector identities and FIR profiles first.
     pub(crate) fn update_controls_from(&mut self, prepared: &Self) {
@@ -391,6 +401,7 @@ impl ReceivePath {
             vox_envelope_state: envelope_meter::State::default(),
             measurement_state: envelope_meter::State::default(),
             ctcss_state,
+            single_tone: None,
             dcs_state,
             native_work: vec![0.0; native_samples],
             baseband: vec![0.0; baseband_capacity],
@@ -527,7 +538,10 @@ impl ReceivePath {
             self.last_baseband_count = 0;
             self.last_native_count = 0;
             self.last_result = ProcessResult {
-                ctcss_decoded: self.ctcss_state.decoded(),
+                ctcss_decoded: self.single_tone.as_ref().map_or_else(
+                    || self.ctcss_state.decoded(),
+                    crate::ctcss_single::SingleTone::decoded,
+                ),
                 ctcss_tail_tone_active: self.ctcss_state.tail_tone_active(),
                 ctcss_decoder_peak: f32::from(self.center_state.peak) / 32_768.0,
                 dcs_valid: self.dcs_state.valid(),
@@ -619,7 +633,7 @@ impl ReceivePath {
         }
         let ctcss_carrier = external_carrier.unwrap_or(carrier_detect);
         self.ctcss_state.clear_tail_on_carrier_loss(ctcss_carrier);
-        let ctcss_decoded = if baseband_count != 0
+        let legacy_ctcss_decoded = if baseband_count != 0
             && self.ctcss_state.enabled()
             && (self.voice_processing_active || self.ctcss_state.decoded() != -1)
         {
@@ -633,6 +647,17 @@ impl ReceivePath {
         } else {
             self.ctcss_state.decoded()
         };
+        let ctcss_tail_tone_active = self.ctcss_state.tail_tone_active();
+        let ctcss_decoded = self
+            .single_tone
+            .as_mut()
+            .map_or(legacy_ctcss_decoded, |detector| {
+                detector.observe(
+                    &self.baseband[..baseband_count],
+                    ctcss_carrier && !ctcss_tail_tone_active,
+                    self.lsd_controls.output_gain,
+                )
+            });
 
         self.last_result = ProcessResult {
             native_frame_count: native_frame_count_u32,
@@ -641,7 +666,7 @@ impl ReceivePath {
             carrier_detect,
             vox_detect,
             ctcss_decoded,
-            ctcss_tail_tone_active: self.ctcss_state.tail_tone_active(),
+            ctcss_tail_tone_active,
             dcs_valid: self.dcs_state.valid(),
             ctcss_decoder_peak: f32::from(self.center_state.peak) / 32_768.0,
             rssi_peak: self.frontend_state.rssi_peak,
