@@ -4264,13 +4264,14 @@ mod tests {
         }
         assert_eq!(quiet.ctcss_decoded_index, 11);
         assert!((2300.0..=2500.0).contains(&(quiet.ctcss_decoder_peak * 32_768.0)));
-        for pair in [[153.7, 269.1], [941.0, 1209.0]] {
+        for pair in [[153.7, 269.1], [150.0, 150.0], [941.0, 1209.0]] {
             for tick in 0..25 {
                 let result = process(true, 100.0, 0.0, pair, tick == 0);
                 assert_eq!((result.carrier_active, result.receiver_keyed), (1, 1));
             }
             for _ in 0..25 {
-                process(true, 100.0, 0.0, [0.0; 2], false);
+                let result = process(true, 100.0, 0.0, [0.0; 2], false);
+                assert_eq!(result.receiver_keyed, 1);
             }
         }
         process(true, 100.0, TAU / 3.0, [0.0; 2], true);

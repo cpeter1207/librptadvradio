@@ -8,6 +8,10 @@ const STEP: usize = 160;
 // Keep the input threshold proportional to the configured decoder gain.
 const DECODER_PEAK: f32 = 0.013;
 const SIDE_POWER_RATIO: f32 = 1.05 * 1.05;
+const MAX_MASKED_STEPS: u8 = 10;
+const MASKED_RMS_RATIO: f32 = 0.8;
+const PHASE_RMS_RATIO: f32 = 0.8;
+const REVERSE_POWER_RATIO: f32 = 1.5 * 1.5;
 
 // The released decoder's mask uses this standard tone order.
 const TONES: [f64; crate::ctcss_client::TONE_COUNT] = [
@@ -18,14 +22,27 @@ const TONES: [f64; crate::ctcss_client::TONE_COUNT] = [
 
 pub(crate) struct SingleTone {
     index: i16,
-    coefficients: Box<[[[f32; 2]; 3]]>,
+    coefficients: Box<[WindowSample]>,
     phase_coefficients: [[f32; 2]; STEP],
     phase_advance: [f32; 2],
     history: Box<[f32]>,
     next: usize,
     filled: usize,
     qualified: bool,
+    confirmed_power: f32,
+    masked_steps: u8,
     recent_phases: [Option<[f32; 2]>; 2],
+}
+
+struct WindowSample {
+    projections: [[f32; 2]; 3],
+    weight: f32,
+}
+
+enum Evidence {
+    Confirmed(f32),
+    Masked,
+    Rejected,
 }
 
 impl SingleTone {
@@ -43,14 +60,19 @@ impl SingleTone {
             0.35875 - 0.48829 * angle.cos() + 0.14128 * (2.0 * angle).cos()
                 - 0.01168 * (3.0 * angle).cos()
         };
-        let normalization = 2.0 / (0..WINDOW).map(window).sum::<f64>();
+        let normalization = 1.0 / (0..WINDOW).map(window).sum::<f64>();
         let oscillator = |frequency: f64, sample: usize, amplitude: f64| {
             let (sin, cos) = (TAU * frequency * sample as f64 / RATE).sin_cos();
             [(amplitude * sin) as f32, (amplitude * cos) as f32]
         };
         let coefficients = (0..WINDOW)
             .map(|i| {
-                frequencies.map(|frequency| oscillator(frequency, i, window(i) * normalization))
+                let weight = window(i) * normalization;
+                WindowSample {
+                    projections: frequencies
+                        .map(|frequency| oscillator(frequency, i, 2.0 * weight)),
+                    weight: weight as f32,
+                }
             })
             .collect();
         let [sin, cos] = oscillator(tone, STEP, 1.0);
@@ -63,6 +85,8 @@ impl SingleTone {
             next: 0,
             filled: 0,
             qualified: false,
+            confirmed_power: 0.0,
+            masked_steps: 0,
             recent_phases: [None; 2],
         })
     }
@@ -75,6 +99,8 @@ impl SingleTone {
         self.next = 0;
         self.filled = 0;
         self.qualified = false;
+        self.confirmed_power = 0.0;
+        self.masked_steps = 0;
         self.recent_phases = [None; 2];
     }
 
@@ -92,27 +118,59 @@ impl SingleTone {
                 if self.reverse_burst(minimum) {
                     self.reset();
                 } else if self.filled == WINDOW {
-                    self.qualified = self.matches_tone(minimum);
+                    self.qualify(minimum);
                 }
             }
         }
         self.decoded()
     }
 
-    fn matches_tone(&self, minimum: f32) -> bool {
+    fn qualify(&mut self, minimum: f32) {
+        match self.evidence(minimum) {
+            Evidence::Confirmed(power) => {
+                self.qualified = true;
+                self.confirmed_power = power;
+                self.masked_steps = 0;
+            }
+            Evidence::Masked if self.qualified && self.masked_steps < MAX_MASKED_STEPS => {
+                self.masked_steps += 1;
+            }
+            Evidence::Masked | Evidence::Rejected => {
+                self.qualified = false;
+                self.confirmed_power = 0.0;
+                self.masked_steps = 0;
+            }
+        }
+    }
+
+    fn evidence(&self, minimum: f32) -> Evidence {
         let mut projections = [[0.0; 2]; 3];
+        let mut energy = 0.0;
         for (&sample, coefficients) in self.history[self.next..]
             .iter()
             .chain(&self.history[..self.next])
             .zip(self.coefficients.iter())
         {
-            for (projection, [re, im]) in projections.iter_mut().zip(coefficients) {
+            energy += sample * sample * coefficients.weight;
+            for (projection, [re, im]) in projections.iter_mut().zip(coefficients.projections) {
                 projection[0] += sample * re;
                 projection[1] += sample * im;
             }
         }
         let [target, lower, upper] = projections.map(|[re, im]| re * re + im * im);
-        target >= minimum * minimum && target >= SIDE_POWER_RATIO * lower.max(upper)
+        let side = lower.max(upper);
+        if target < minimum * minimum {
+            Evidence::Rejected
+        } else if target >= SIDE_POWER_RATIO * side {
+            Evidence::Confirmed(target)
+        } else if energy > MASKED_RMS_RATIO * MASKED_RMS_RATIO * side.max(self.confirmed_power) {
+            // A clean tone has RMS near 0.707 of its peak. Require extra energy relative to both
+            // the side bin and the accepted tone, including when a wrong tone is outside the bins.
+            // This can only retain an acquired tone briefly, and never opens the receiver.
+            Evidence::Masked
+        } else {
+            Evidence::Rejected
+        }
     }
 
     fn reverse_burst(&mut self, minimum: f32) -> bool {
@@ -128,7 +186,8 @@ impl SingleTone {
         }
         let power = re * re + im * im;
         // Compare phases only when this short span is predominantly the tone.
-        let current = (power >= minimum * minimum && energy <= 0.81 * STEP as f32 * power)
+        let current = (power >= minimum * minimum
+            && energy <= PHASE_RMS_RATIO * PHASE_RMS_RATIO * STEP as f32 * power)
             .then_some([re, im]);
         let previous = self.recent_phases;
         self.recent_phases = [current, previous[0]];
@@ -141,8 +200,12 @@ impl SingleTone {
             let [re, im] = expected;
             expected = [cos * re + sin * im, cos * im - sin * re];
             prior.is_some_and(|[old_re, old_im]| {
+                let old_power = old_re * old_re + old_im * old_im;
                 let dot = old_re * expected[0] + old_im * expected[1];
-                dot <= -0.4 * (power * (old_re * old_re + old_im * old_im)).sqrt()
+                // A much louder apparent tone can be speech, not a phase reversal of the same tone.
+                power.max(old_power) <= REVERSE_POWER_RATIO * self.confirmed_power
+                    && power.min(old_power) * REVERSE_POWER_RATIO >= self.confirmed_power
+                    && dot <= -0.4 * (power * old_power).sqrt()
             })
         })
     }
@@ -151,6 +214,85 @@ impl SingleTone {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GAIN_36_DB_Q8: i32 = 16_153;
+
+    fn run_mixed_signal(frequency: f64, peak: f64, phase: f64, blocks: usize, ramp_ms: f64) {
+        let mut detector = SingleTone::new(1 << 11).unwrap();
+        for block in 0..48 {
+            let samples: [f32; STEP] = std::array::from_fn(|i| {
+                let time = (block * STEP + i) as f64 / RATE;
+                let tone = 0.0034 * (TAU * 100.0 * time).sin();
+                let voiced = if (25..25 + blocks).contains(&block) {
+                    let from_onset = time - 0.5;
+                    let ramp_position = (from_onset * 1000.0 / ramp_ms).min(1.0);
+                    let envelope = 0.5 - 0.5 * (0.5 * TAU * ramp_position).cos();
+                    peak * envelope * (TAU * frequency * time + phase).sin()
+                } else {
+                    0.0
+                };
+                (tone + voiced) as f32
+            });
+            let decoded = detector.observe(&samples, true, GAIN_36_DB_Q8);
+            if block >= 24 {
+                assert_eq!(
+                    decoded, 11,
+                    "tone lost in block {block} with {frequency} Hz voice"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn acquired_tone_stays_qualified_through_a_strong_voice_onset_and_release() {
+        run_mixed_signal(150.0, 0.42, 0.0, 18, 20.0);
+    }
+
+    #[test]
+    fn louder_near_band_voice_does_not_look_like_a_reverse_burst() {
+        run_mixed_signal(115.0, 0.02, 0.75 * TAU, 3, 4.0);
+        run_mixed_signal(110.0, 0.01, 5.0 * TAU / 12.0, 3, 4.0);
+    }
+
+    #[test]
+    fn adjacent_tone_releases_and_cannot_reopen_even_with_interference() {
+        for (index, adjacent, interference, maximum_steps) in
+            [(11, 10, 0.0, 9), (11, 10, 0.15, 19), (28, 29, 0.0, 7)]
+        {
+            let tone = TONES[index];
+            let mut detector = SingleTone::new(1 << index).unwrap();
+            let mut first_closed = None;
+            for block in 0..60 {
+                let samples: [f32; STEP] = std::array::from_fn(|i| {
+                    let time = (block * STEP + i) as f64 / RATE;
+                    let qualified = block < 25;
+                    let tone_cycles = if qualified {
+                        tone * time
+                    } else {
+                        tone * 0.5 + TONES[adjacent] * (time - 0.5)
+                    };
+                    let masking = if qualified {
+                        0.0
+                    } else {
+                        interference * (TAU * 941.0 * time).sin()
+                    };
+                    (0.0034 * (TAU * tone_cycles).sin() + masking) as f32
+                });
+                let decoded = detector.observe(&samples, true, GAIN_36_DB_Q8);
+                if block == 24 {
+                    assert_eq!(decoded, index as i16);
+                } else if block >= 25 {
+                    if decoded == -1 {
+                        first_closed.get_or_insert(block - 25 + 1);
+                    }
+                    if first_closed.is_some() {
+                        assert_eq!(decoded, -1);
+                    }
+                }
+            }
+            assert!(first_closed.is_some_and(|steps| steps <= maximum_steps));
+        }
+    }
 
     #[test]
     fn gain_update_admits_weak_tone_and_carrier_loss_resets_it() {
