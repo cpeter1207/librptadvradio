@@ -15,6 +15,7 @@ mod calibrated_test_tone;
 mod center_slicer;
 mod ctcss_client;
 mod ctcss_render_state;
+mod ctcss_single;
 mod dcs_client;
 mod dcs_turnoff;
 mod deemphasis_integrator;

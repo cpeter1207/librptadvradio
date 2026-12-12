@@ -78,14 +78,19 @@ pub struct Config {
     pub subaudible_source: SubaudibleSource,
     /// Permit receive when the legacy CTCSS override is asserted.
     pub subaudible_override: bool,
-    /// Permit carrier during logical transmit for the advanced transport.
-    pub advanced_transport: bool,
     /// Permit carrier during logical transmit for a duplex radio.
     pub radio_duplex: bool,
     /// Whole 20 ms qualification intervals required before receiver keying.
     pub rx_on_delay_frames: u32,
     /// Whole 20 ms intervals required after transmitter release.
     pub tx_off_delay_frames: u32,
+}
+
+impl Config {
+    /// Whether physical duplex excludes receive during rendered transmitter PTT.
+    pub(crate) fn transmit_inhibits_receive(&self, tx_ptt_out: bool) -> bool {
+        tx_ptt_out && !self.radio_duplex
+    }
 }
 
 /// Canonical adapter snapshots supplied once for a bounded native tick.
@@ -202,11 +207,9 @@ fn resolve_indications(config: &Config, inputs: &Inputs, state: &mut State) {
         state.external_carrier_detect = raw_carrier;
     }
 
-    let mut carrier =
-        raw_carrier && (!inputs.tx_ptt_out || config.advanced_transport || config.radio_duplex);
-    if inputs.txrx_blanking_active {
-        carrier = false;
-    }
+    let mut carrier = raw_carrier
+        && !config.transmit_inhibits_receive(inputs.tx_ptt_out)
+        && !inputs.txrx_blanking_active;
 
     let mut subaudible = dsp_subaudible_active(inputs);
     match config.subaudible_source {
@@ -408,10 +411,15 @@ mod tests {
 
         config.radio_duplex = false;
         inputs.tx_ptt_out = true;
-        assert!(!advance(&config, &inputs, 0, &mut state).carrier_active);
+        let half = advance(&config, &inputs, 0, &mut state);
+        assert!(!half.carrier_active);
+        assert!(!half.rx_keyed);
+        assert!(state.external_carrier_detect);
 
-        config.advanced_transport = true;
-        assert!(advance(&config, &inputs, 0, &mut state).carrier_active);
+        config.radio_duplex = true;
+        let full = advance(&config, &inputs, 0, &mut state);
+        assert!(full.carrier_active);
+        assert!(full.rx_keyed);
 
         inputs.txrx_blanking_active = true;
         assert!(!advance(&config, &inputs, 0, &mut state).carrier_active);

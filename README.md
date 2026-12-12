@@ -21,6 +21,10 @@ independent external snapshot. External snapshots must be marked valid.
 A station with an external CTCSS indication can use `RPTADV_RADIO_SUBAUDIBLE_EXTERNAL` when the sized ABI-5 descriptor reaches `RPTADV_RADIO_DESCRIPTOR_QUALIFICATION_MIN_SIZE` and advertises `RPTADV_RADIO_FEATURE_EXTERNAL_TONE`. Pass the independent `RPTADV_RADIO_RECEIVE_EXTERNAL_TONE_VALID` and `RPTADV_RADIO_RECEIVE_EXTERNAL_TONE_PRESENT` receive bits for each block. Losing validity closes reception through this qualifier even when tone override is enabled. The control owner supplies the snapshot; the radio callback performs no device I/O.
 Open carrier keeps receive available while still requiring the selected CTCSS
 or DCS qualifier. CTCSS qualification follows the configured carrier source.
+Half-duplex sessions close the managed receiver during transmit and retain raw
+input measurements for diagnostics. A single configured DSP CTCSS tone is
+qualified from unclipped baseband. Brief voice masking can retain an acquired
+tone. A valid reverse burst or loss of carrier ends qualification.
 Receive processing is returned to the adapter with qualification; ABI 5
 intentionally has no direct software local repeat path. Transmit consumes only
 the prepared program-ring port before native signaling and output routing.
