@@ -4349,12 +4349,13 @@ mod tests {
     }
 
     #[test]
-    fn prepared_update_preserves_acquired_receive_decode() {
+    fn single_tone_evidence_requires_fresh_carrier_and_the_same_receive_source() {
         let mut config = valid_config();
         config.maximum_receive_frame_count = 960;
         config.receive.ctcss_enabled = 1;
         config.receive.ctcss_tone_mask = 1 << 11;
-        config.qualification.subaudible_source = 1;
+        config.qualification.carrier_source = 7;
+        config.qualification.subaudible_source = 3;
         let session = TestSession::prepared(&config, &SessionPorts::default());
         let input: Vec<f32> = (0..960)
             .flat_map(|index| {
@@ -4362,14 +4363,19 @@ mod tests {
                 [sample, sample]
             })
             .collect();
-        let mut output = [0.0; 960];
-        let mut result = ReceiveResult::default();
-        let controls = ReceiveInput {
-            hardware_carrier: 1,
-            hardware_subaudible: 1,
-            ..ReceiveInput::default()
-        };
-        for _ in 0..100 {
+        let receive_tone = |carrier_valid| {
+            let mut output = [0.0; 960];
+            let mut result = ReceiveResult::default();
+            let controls = ReceiveInput {
+                hardware_subaudible: 1,
+                subaudible_override: RECEIVE_EXTERNAL_COR_PRESENT
+                    | if carrier_valid {
+                        RECEIVE_EXTERNAL_COR_VALID
+                    } else {
+                        0
+                    },
+                ..ReceiveInput::default()
+            };
             assert_eq!(
                 unsafe {
                     receive(
@@ -4383,32 +4389,42 @@ mod tests {
                 },
                 OK
             );
-        }
-        assert_eq!(result.ctcss_decoded_index, 11);
+            (result.ctcss_decoded_index, result.receiver_keyed)
+        };
+        let acquire = || {
+            for _ in 0..40 {
+                receive_tone(true);
+            }
+            assert_eq!(receive_tone(true), (11, 1));
+        };
+        let apply = |config: &SessionConfig| {
+            let mut update = ptr::null_mut();
+            assert_eq!(
+                unsafe { prepare_update(config, &SessionPorts::default(), &mut update) },
+                OK
+            );
+            assert_eq!(unsafe { apply_receive_update(session.0, update) }, OK);
+            unsafe { destroy_update(update) };
+        };
+
+        acquire();
         config.receive_input_gain = 1.1;
         config.receive.ctcss_decoder_gain = 1.1;
-        let mut update = ptr::null_mut();
-        assert_eq!(
-            unsafe { prepare_update(&config, &SessionPorts::default(), &mut update) },
-            OK
-        );
-        assert_eq!(unsafe { apply_receive_update(session.0, update) }, OK);
-        unsafe { destroy_update(update) };
-        assert_eq!(
-            unsafe {
-                receive(
-                    session.0,
-                    input.as_ptr(),
-                    output.as_mut_ptr(),
-                    960,
-                    &controls,
-                    &mut result,
-                )
-            },
-            OK
-        );
-        assert_eq!(result.ctcss_decoded_index, 11);
-        assert_eq!(result.receiver_keyed, 1);
+        apply(&config);
+        assert_eq!(receive_tone(true), (11, 1));
+
+        assert_eq!(receive_tone(false), (-1, 0));
+        assert_eq!(receive_tone(true), (-1, 0));
+        acquire();
+
+        config.receive_channel = 1;
+        apply(&config);
+        assert_eq!(receive_tone(true), (-1, 0));
+        acquire();
+
+        config.qualification.subaudible_source = 1;
+        apply(&config);
+        assert_eq!(receive_tone(true), (-1, 1));
     }
 
     #[test]

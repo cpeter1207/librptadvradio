@@ -235,10 +235,7 @@ mod tests {
             });
             let decoded = detector.observe(&samples, true, GAIN_36_DB_Q8);
             if block >= 24 {
-                assert_eq!(
-                    decoded, 11,
-                    "tone lost in block {block} with {frequency} Hz voice"
-                );
+                assert_eq!(decoded, 11, "block {block}, {frequency} Hz voice");
             }
         }
     }
@@ -296,6 +293,9 @@ mod tests {
 
     #[test]
     fn gain_update_admits_weak_tone_and_carrier_loss_resets_it() {
+        assert!(SingleTone::new(0).is_none());
+        assert!(SingleTone::new(3).is_none());
+        assert!(SingleTone::new(1 << 63).is_none());
         let mut detector = SingleTone::new(1 << 11).unwrap();
         let signal = |frequency: f64| -> [f32; WINDOW] {
             std::array::from_fn(|i| (0.00058 * (TAU * frequency * i as f64 / RATE).sin()) as f32)
@@ -307,5 +307,18 @@ mod tests {
         assert_eq!(detector.observe(&quiet[..STEP], false, high_gain), -1);
         assert_eq!(detector.observe(&signal(97.4), true, high_gain), -1);
         assert_eq!(detector.observe(&[0.0; WINDOW], true, high_gain), -1);
+        assert_eq!(detector.observe(&quiet, true, high_gain), 11);
+        assert_eq!(detector.observe(&quiet[..STEP], true, 0), -1);
+        assert_eq!(detector.observe(&quiet[..STEP], true, high_gain), -1);
+    }
+
+    #[test]
+    fn weak_phase_reversal_does_not_displace_the_confirmed_tone() {
+        let mut detector = SingleTone::new(1 << 11).unwrap();
+        let tone: [f32; WINDOW] =
+            std::array::from_fn(|i| (0.0034 * (TAU * 100.0 * i as f64 / RATE).sin()) as f32);
+        assert_eq!(detector.observe(&tone, true, GAIN_36_DB_Q8), 11);
+        let weak_reverse: [f32; STEP] = std::array::from_fn(|i| -0.3 * tone[i]);
+        assert_eq!(detector.observe(&weak_reverse, true, GAIN_36_DB_Q8), 11);
     }
 }
