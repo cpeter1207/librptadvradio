@@ -43,6 +43,13 @@ waveform-aligned overlaps at 48 kHz. Programme spans marked with
 queue, including spans with both voice and telemetry. Consumers that send this
 marker must check `RPTADV_RADIO_FEATURE_PROGRAM_TIMING`.
 
+The ABI 5 session configuration has a sized `tx_settle_grace_ms` tail.
+Physical rekeys after an observed unkey shorter than that interval skip
+the audio settle delay. First key-up and intervals at or beyond the grace
+period use the full delay. An omitted tail defaults to 10000 ms, and an
+explicit zero disables the grace period. Consumers that send the setting
+must check `RPTADV_RADIO_FEATURE_TX_SETTLE_GRACE`.
+
 ABI 5 replaces earlier granular migration operations.
 Consumers must validate the descriptor and SONAME before creating a session.
 

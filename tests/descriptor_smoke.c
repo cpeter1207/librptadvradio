@@ -165,6 +165,7 @@ int main(void)
 	assert(descriptor != NULL);
 	assert(descriptor->struct_size == sizeof(*descriptor));
 	assert(descriptor->abi_version == RPTADV_RADIO_ABI_VERSION);
+	assert((descriptor->qualification_features & RPTADV_RADIO_FEATURE_TX_SETTLE_GRACE) != 0);
 	assert(strcmp(descriptor->capability_name, "rptadv.radio-core") == 0);
 	assert(descriptor->session_create != NULL);
 	assert(descriptor->session_warm != NULL);

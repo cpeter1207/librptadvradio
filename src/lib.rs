@@ -182,7 +182,7 @@ static DESCRIPTOR: RadioDescriptor = RadioDescriptor {
     speech_analysis_reset: speech_analysis::reset,
     speech_analysis_destroy: speech_analysis::destroy,
     speech_analysis_create_configured: speech_analysis::create_configured,
-    qualification_features: 1 | 2,
+    qualification_features: 1 | 2 | 4,
 };
 
 /// Return the immutable ABI 5 whole-session function table.
