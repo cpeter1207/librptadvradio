@@ -15,8 +15,8 @@ class PackagingContracts(unittest.TestCase):
     def test_quality_image_uses_published_samplerate_abi2_pin(self):
         image = (ROOT / "containers/quality.Dockerfile").read_text()
         for package in ("librptadv-samplerate-adapter2", "librptadv-samplerate-adapter-dev"):
-            self.assertIn(package + "=0.2.0~alpha3-1", image)
-        self.assertIn("samplerate at `0.2.0~alpha3-1`", (ROOT / "QUALITY.md").read_text())
+            self.assertIn(package + "=0.2.0~alpha4-1", image)
+        self.assertIn("samplerate at `0.2.0~alpha4-1`", (ROOT / "QUALITY.md").read_text())
 
     def test_candidate_version_and_abi_identifiers_match(self):
         manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
