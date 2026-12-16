@@ -530,10 +530,37 @@ mod tests {
         );
     }
 
+    const PRIOR_PHASES: [u32; 7] = [0, 1, 5, 479, 959, 960, 1_919];
+
+    fn assert_delay_across_partitions(
+        config: &Config,
+        inputs: &Inputs,
+        initial: State,
+        prior_frames: u32,
+    ) {
+        const PARTITIONS: [u32; 7] = [5, 1, 7, 5, 942, 479, 481];
+        let mut threshold = initial;
+        let mut whole = initial;
+        let mut partitioned = initial;
+
+        assert!(
+            !advance(config, inputs, 1_919, &mut threshold).rx_keyed,
+            "prior phase {prior_frames}"
+        );
+        assert!(
+            advance(config, inputs, 1, &mut threshold).rx_keyed,
+            "prior phase {prior_frames}"
+        );
+
+        assert!(advance(config, inputs, 1_920, &mut whole).rx_keyed);
+        for frames in PARTITIONS {
+            let _ = advance(config, inputs, frames, &mut partitioned);
+        }
+        assert_eq!(partitioned, whole, "prior phase {prior_frames}");
+    }
+
     #[test]
     fn receive_rise_has_the_same_delay_after_each_prior_callback_phase() {
-        const PARTITIONS: [u32; 7] = [5, 1, 7, 5, 942, 479, 481];
-        const PRIOR_PHASES: [u32; 7] = [0, 1, 5, 479, 959, 960, 1_919];
         let config = Config {
             rx_on_delay_frames: 2,
             ..enabled_config()
@@ -545,36 +572,16 @@ mod tests {
         let active = active_inputs();
 
         for prior_frames in PRIOR_PHASES {
-            let mut threshold = State::default();
-            let mut whole = State::default();
-            let mut partitioned = State::default();
+            let mut initial = State::default();
             if prior_frames != 0 {
-                let _ = advance(&config, &inactive, prior_frames, &mut threshold);
-                let _ = advance(&config, &inactive, prior_frames, &mut whole);
-                let _ = advance(&config, &inactive, prior_frames, &mut partitioned);
+                let _ = advance(&config, &inactive, prior_frames, &mut initial);
             }
-
-            assert!(
-                !advance(&config, &active, 1_919, &mut threshold).rx_keyed,
-                "prior phase {prior_frames}"
-            );
-            assert!(
-                advance(&config, &active, 1, &mut threshold).rx_keyed,
-                "prior phase {prior_frames}"
-            );
-
-            assert!(advance(&config, &active, 1_920, &mut whole).rx_keyed);
-            for frames in PARTITIONS {
-                let _ = advance(&config, &active, frames, &mut partitioned);
-            }
-            assert_eq!(partitioned, whole, "prior phase {prior_frames}");
+            assert_delay_across_partitions(&config, &active, initial, prior_frames);
         }
     }
 
     #[test]
     fn ptt_release_has_the_same_guard_after_each_prior_callback_phase() {
-        const PARTITIONS: [u32; 7] = [5, 1, 7, 5, 942, 479, 481];
-        const PRIOR_PHASES: [u32; 7] = [0, 1, 5, 479, 959, 960, 1_919];
         let config = Config {
             tx_off_delay_frames: 2,
             ..enabled_config()
@@ -586,27 +593,9 @@ mod tests {
         };
 
         for prior_frames in PRIOR_PHASES {
-            let mut threshold = State::default();
-            let mut whole = State::default();
-            let mut partitioned = State::default();
-            let _ = advance(&config, &keyed, prior_frames, &mut threshold);
-            let _ = advance(&config, &keyed, prior_frames, &mut whole);
-            let _ = advance(&config, &keyed, prior_frames, &mut partitioned);
-
-            assert!(
-                !advance(&config, &released, 1_919, &mut threshold).rx_keyed,
-                "prior phase {prior_frames}"
-            );
-            assert!(
-                advance(&config, &released, 1, &mut threshold).rx_keyed,
-                "prior phase {prior_frames}"
-            );
-
-            assert!(advance(&config, &released, 1_920, &mut whole).rx_keyed);
-            for frames in PARTITIONS {
-                let _ = advance(&config, &released, frames, &mut partitioned);
-            }
-            assert_eq!(partitioned, whole, "prior phase {prior_frames}");
+            let mut initial = State::default();
+            let _ = advance(&config, &keyed, prior_frames, &mut initial);
+            assert_delay_across_partitions(&config, &released, initial, prior_frames);
         }
     }
 
