@@ -215,7 +215,7 @@ struct rptadv_radio_transmit_config {
   uint32_t dcs_turnoff_enabled; /**< Enable DCS turn-off. */
   int32_t dcs_turnoff_duration_ms; /**< DCS turn-off duration. */
   int32_t receiver_blanking_ms; /**< Post-PTT receive blanking. */
-  int32_t tx_settle_time_ms; /**< Audio delay after physical PTT. */
+  int32_t tx_settle_time_ms; /**< Extra delay after physical PTT. Zero still waits for assertion on RF routes. */
   uint32_t cpu_saver_enabled; /**< Halt idle signaling work. */
   int32_t dcs_code; /**< Transmit DCS code. */
   uint32_t dcs_inverted; /**< Invert transmit DCS polarity. */

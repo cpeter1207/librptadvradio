@@ -40,8 +40,12 @@ route 5 remains invalid. This additive selector keeps the ABI 5 record layouts,
 descriptor operations and SONAME unchanged. Use a matching header, adapter and
 renderer build: an older renderer rejects route 6 during setup.
 
-After physical PTT is confirmed, TX Settle buffers all programme until the
-configured interval elapses. The radio catches up on live voice using short,
+From alpha17, an RF route requests PTT immediately and buffers the first
+programme samples until the hardware confirms the key. Zero TX Settle
+plays the queued audio on that confirmation. An additional configured
+delay starts at confirmation. Speaker-only stations keep their independent
+playout. On mixed outputs the shared programme waits for key confirmation
+during a transmit request. The radio catches up on live voice using short,
 waveform-aligned overlaps at 48 kHz. Programme spans marked with
 `preserve_timing` keep their original samples and duration through the settle
 queue, including spans with both voice and telemetry. Consumers that send this
