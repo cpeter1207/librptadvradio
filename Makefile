@@ -14,7 +14,7 @@ PKG_CONFIG ?= pkg-config
 
 PACKAGE := librptadvradio
 CRATE := rptadvradio
-PACKAGE_VERSION ?= 0.1.0-alpha.16
+PACKAGE_VERSION ?= 0.1.0-alpha.17
 SOVERSION := 5
 PREFIX ?= /usr/local
 DESTDIR ?=
@@ -45,7 +45,18 @@ COVERAGE_TOOLCHAIN ?= nightly-2025-06-01
 COVERAGE_DIR = build/coverage
 COVERAGE_TARGET_DIR = build/llvm-cov-target
 COVERAGE_JSON = $(COVERAGE_DIR)/coverage.json
-COVERAGE_PRODUCTION_ROOT = $(CURDIR)/src
+COVERAGE_LIBDIR = /usr/lib/$(DEBIAN_MULTIARCH)
+COVERAGE_STAMP = $(PYTHON) tools/coverage_stamp.py
+COVERAGE_INPUTS = "$(COVERAGE_TOOLCHAIN)" "$(COVERAGE_JSON)" \
+	"$(COVERAGE_LIBDIR)/librptadvsquelch.so" "$(COVERAGE_LIBDIR)/librptadvsquelch.so.2" \
+	"$(COVERAGE_LIBDIR)/librptadvctcss.so" "$(COVERAGE_LIBDIR)/librptadvctcss.so.2" \
+	"$(COVERAGE_LIBDIR)/librptadvdcs.so" "$(COVERAGE_LIBDIR)/librptadvdcs.so.1" \
+	"$(COVERAGE_LIBDIR)/librptadv_samplerate_adapter.so" "$(COVERAGE_LIBDIR)/librptadv_samplerate_adapter.so.2" \
+	/usr/include/rptadvsquelch/rptadvsquelch.h /usr/include/rptadvctcss/rptadvctcss.h \
+	/usr/include/rptadvdcs/rptadvdcs.h /usr/include/rptadv_samplerate_adapter/rptadv_samplerate_adapter.h \
+	"$$(command -v cc)"
+PACKAGE_BUILD_OPTIONS = $(DEB_BUILD_OPTIONS)
+export PYTHONDONTWRITEBYTECODE := 1
 QUALITY_BASE_IMAGE ?= ghcr.io/cpeter1207/rpt-advanced-quality-debian13:latest
 QUALITY_IMAGE ?= $(PACKAGE)-quality:local
 QUALITY_LAUNCHER = tools/run-in-quality-container.sh
@@ -54,6 +65,7 @@ QUALITY_LAUNCHER = tools/run-in-quality-container.sh
 # versioned and linker symlinks for Debian and pkg-config consumers.
 SONAME_RUSTFLAGS = $(RUSTFLAGS) -C link-arg=-Wl,-soname,$(LIBRARY_BASENAME).so.$(SOVERSION)
 
+.PHONY: python-tests test-c-abi coverage-host coverage-generate
 .PHONY: all quality lint static-analysis docs rustdoc test coverage install install-check \
 	debian-package-check dist distcheck platform-verify ci quality-image container-coverage clean FORCE
 
@@ -98,24 +110,43 @@ docs: rustdoc | build
 rustdoc:
 	RUSTDOCFLAGS="-D warnings" $(CARGO) doc --no-deps --locked --document-private-items
 
-test:
+python-tests:
 	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
+
+test: python-tests
 	$(CARGO) test --all-targets --locked
-	$(MAKE) $(C_SMOKE_BINARY)
+	+$(MAKE) test-c-abi
+
+test-c-abi: $(C_SMOKE_BINARY)
 	./$(C_SMOKE_BINARY)
 
 $(C_SMOKE_BINARY): $(C_SMOKE_SOURCE) $(HEADER) $(LIBRARY_LINK) | build
 	$(CC) -std=c11 -Wall -Wextra -Werror -Iinclude $< -Lbuild \
 		-l$(CRATE) -Wl,-rpath,'$$ORIGIN' -o $@
 
-# Native Debian 13 amd64 only: audit the JSON rather than trusting a human
-# summary, and exclude the in-tree Rust test module from production coverage.
-coverage:
+# Keep the source and fixture identity from before instrumentation. A failed
+# suite or an incomplete production report must not leave a reusable stamp.
+coverage-host:
+	test "$(DEBIAN_ARCH)" = amd64
+	test "$$(dpkg --print-architecture)" = amd64
+
+coverage-generate: coverage-host
 	rm -rf $(COVERAGE_DIR) $(COVERAGE_TARGET_DIR)
 	mkdir -p $(COVERAGE_DIR)
-	RUSTUP_TOOLCHAIN=$(COVERAGE_TOOLCHAIN) CARGO_LLVM_COV_TARGET_DIR=$(abspath $(COVERAGE_TARGET_DIR)) \
-		$(CARGO_LLVM_COV) --all-targets --locked --branch --json --output-path $(COVERAGE_JSON)
-	$(PYTHON) -c 'import json, os, sys; report=json.load(open(sys.argv[1], encoding="utf-8")); root=os.path.realpath(sys.argv[2]); files={}; [files.setdefault(path, entry["summary"]) for datum in report.get("data", []) for entry in datum.get("files", []) for path in (os.path.realpath(entry["filename"]),) if os.path.commonpath((root,path)) == root and "{}tests{}".format(os.path.sep,os.path.sep) not in path]; failures=[(path,metric,summary.get(metric,{})) for path,summary in sorted(files.items()) for metric in ("lines","branches") if not isinstance(summary.get(metric),dict) or summary[metric].get("covered") != summary[metric].get("count")]; print("verified production coverage for {} source files".format(len(files))); [print("{}: {} {}/{}".format(path,metric,values.get("covered","missing"),values.get("count","missing")),file=sys.stderr) for path,metric,values in failures]; raise SystemExit(1 if not files or failures else 0)' $(COVERAGE_JSON) $(COVERAGE_PRODUCTION_ROOT)
+	set -eu; inputs_hash=$$($(COVERAGE_STAMP) inputs $(COVERAGE_INPUTS)); \
+		RUSTUP_TOOLCHAIN=$(COVERAGE_TOOLCHAIN) CARGO_LLVM_COV_TARGET_DIR=$(abspath $(COVERAGE_TARGET_DIR)) \
+		$(CARGO_LLVM_COV) --all-targets --locked --branch --json --output-path $(COVERAGE_JSON); \
+		$(COVERAGE_STAMP) record $(COVERAGE_INPUTS) "$$inputs_hash"
+
+# Keep simultaneous goals ordered even when make runs recipes in parallel.
+ifneq (,$(filter platform-verify ci,$(MAKECMDGOALS)))
+coverage: platform-verify
+else ifneq (,$(filter coverage-generate,$(MAKECMDGOALS)))
+coverage: coverage-generate
+endif
+coverage: coverage-host
+	test ! -e $(COVERAGE_DIR)/platform-incomplete
+	$(COVERAGE_STAMP) verify $(COVERAGE_INPUTS)
 
 quality-image:
 	docker image pull $(QUALITY_BASE_IMAGE)
@@ -123,7 +154,7 @@ quality-image:
 		--file containers/quality.Dockerfile containers
 
 container-coverage: quality-image
-	RPTADV_CONTAINER_PULL=0 sh $(QUALITY_LAUNCHER) $(QUALITY_IMAGE) $(MAKE) coverage
+	RPTADV_CONTAINER_PULL=0 sh $(QUALITY_LAUNCHER) $(QUALITY_IMAGE) $(MAKE) coverage-generate
 
 install: all $(PC_FILE)
 	install -d $(DESTDIR)$(LIBDIR) $(DESTDIR)$(PREFIX)/include/rptadvradio \
@@ -161,7 +192,7 @@ install-check: all
 debian-package-check: dist
 	rm -rf $(DEBIAN_SOURCE_PARENT) $(DEBIAN_STAGE)
 	mkdir -p $(DEBIAN_SOURCE_PARENT)
-	build_root=$$(mktemp -d); \
+	set -eu; build_root=$$(mktemp -d); \
 	trap 'rm -rf "$$build_root"' EXIT; \
 	tar -C "$$build_root" -xzf build/$(PACKAGE)-$(PACKAGE_VERSION).tar.gz; \
 	source_dir="$$build_root/$(PACKAGE)-$(PACKAGE_VERSION)"; \
@@ -169,7 +200,7 @@ debian-package-check: dist
 		"$$source_dir"/debian/copyright "$$source_dir"/debian/*.docs \
 		"$$source_dir"/debian/*.install "$$source_dir"/debian/source/*; \
 	chmod 0755 "$$source_dir"/debian/rules; \
-	cd "$$source_dir" && dpkg-buildpackage -us -uc -b; \
+	cd "$$source_dir"; DEB_BUILD_OPTIONS="$(PACKAGE_BUILD_OPTIONS)" dpkg-buildpackage -us -uc -b; \
 	cp "$$build_root"/*.deb "$(DEBIAN_OUTPUT_DIR)/"
 	test -f "$(DEBIAN_RUNTIME_DEB)"
 	test -f "$(DEBIAN_DEV_DEB)"
@@ -183,6 +214,7 @@ debian-package-check: dist
 	$(READELF) -d "$(DEBIAN_STAGE)/usr/lib/$(DEBIAN_MULTIARCH)/$(LIBRARY_BASENAME).so.$(SOVERSION)" | grep -F 'librptadvsquelch.so.2'
 	$(READELF) -d "$(DEBIAN_STAGE)/usr/lib/$(DEBIAN_MULTIARCH)/$(LIBRARY_BASENAME).so.$(SOVERSION)" | grep -F 'librptadvctcss.so.2'
 	$(READELF) -d "$(DEBIAN_STAGE)/usr/lib/$(DEBIAN_MULTIARCH)/$(LIBRARY_BASENAME).so.$(SOVERSION)" | grep -F 'librptadvdcs.so.1'
+	$(READELF) -d "$(DEBIAN_STAGE)/usr/lib/$(DEBIAN_MULTIARCH)/$(LIBRARY_BASENAME).so.$(SOVERSION)" | grep -F 'librptadv_samplerate_adapter.so.2'
 	! $(READELF) -d "$(DEBIAN_STAGE)/usr/lib/$(DEBIAN_MULTIARCH)/$(LIBRARY_BASENAME).so.$(SOVERSION)" | grep -E 'res_usbradio.so|libportaudio.so|libasound.so|libhamlib.so|libavfilter.so'
 	PKG_CONFIG_PATH=$(CURDIR)/$(DEBIAN_STAGE)/usr/lib/$(DEBIAN_MULTIARCH)/pkgconfig \
 		PKG_CONFIG_SYSROOT_DIR=$(CURDIR)/$(DEBIAN_STAGE) $(CC) -std=c11 -Wall -Wextra -Werror \
@@ -210,7 +242,19 @@ distcheck: dist
 	tar -C build/dist-unpacked -xzf build/$(PACKAGE)-$(PACKAGE_VERSION).tar.gz
 	$(MAKE) -C build/dist-unpacked/$(PACKAGE)-$(PACKAGE_VERSION) install-check
 
-platform-verify: test install-check debian-package-check distcheck
+ifeq ($(DEBIAN_ARCH),amd64)
+platform-verify: coverage-generate
+	touch $(COVERAGE_DIR)/platform-incomplete
+	+$(MAKE) python-tests
+	+$(MAKE) test-c-abi
+else
+platform-verify: test
+endif
+	# Only the nested package build has already passed its native suite.
+	+$(MAKE) PACKAGE_BUILD_OPTIONS="nocheck $(DEB_BUILD_OPTIONS)" install-check debian-package-check distcheck
+ifeq ($(DEBIAN_ARCH),amd64)
+	rm -f $(COVERAGE_DIR)/platform-incomplete
+endif
 
 ci: quality platform-verify
 

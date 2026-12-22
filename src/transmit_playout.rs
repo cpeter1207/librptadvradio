@@ -7,6 +7,7 @@ const MAX_QUEUED_PREKEY_FRAMES: usize = 1_000 * FRAMES_PER_MS;
 const WARM_FRAMES: usize = 5_000 * FRAMES_PER_MS;
 
 pub(crate) struct Playout {
+    requires_ptt: bool,
     settle_frames: usize,
     grace_frames: u64,
     unkeyed_frames: u64,
@@ -32,10 +33,13 @@ impl Playout {
         milliseconds: i32,
         grace_ms: u64,
         maximum_frames: usize,
+        requires_ptt: bool,
     ) -> Result<Self, std::collections::TryReserveError> {
         let settle_frames = (milliseconds as usize).saturating_mul(FRAMES_PER_MS);
         let mut queued = VecDeque::new();
-        if settle_frames != 0 {
+        // Even with no extra settle delay, a keyed route can receive programme
+        // before the actuator confirms PTT. Reserve that span outside render.
+        if requires_ptt {
             let capacity = settle_frames
                 .saturating_add(MAX_QUEUED_PREKEY_FRAMES)
                 .saturating_add(maximum_frames);
@@ -53,6 +57,7 @@ impl Playout {
             queued.clear();
         }
         Ok(Self {
+            requires_ptt,
             settle_frames,
             grace_frames: grace_ms.saturating_mul(FRAMES_PER_MS as u64),
             unkeyed_frames: u64::MAX,
@@ -65,10 +70,10 @@ impl Playout {
         })
     }
 
-    /// Update grace without interrupting active playout. A new settle delay
-    /// needs the prepared queue capacity but preserves physical key history.
+    /// A grace-only update keeps the programme. Swap in the prepared queue
+    /// when the delay or keying requirement changes, retaining PTT history.
     pub fn update_from(&mut self, next: &mut Self) {
-        if self.settle_frames == next.settle_frames {
+        if self.settle_frames == next.settle_frames && self.requires_ptt == next.requires_ptt {
             self.grace_frames = next.grace_frames;
         } else {
             next.unkeyed_frames = self.unkeyed_frames;
@@ -114,7 +119,7 @@ impl Playout {
         } else {
             self.unkeyed_frames = self.unkeyed_frames.saturating_add(pcm.len() as u64);
         }
-        if self.settle_frames == 0 {
+        if !self.requires_ptt {
             return passthrough;
         }
         if !physical && (was_physical || (!admitted && !requested)) {
@@ -210,7 +215,7 @@ mod tests {
             (2, 2 * FRAMES_PER_MS + 1, FRAMES_PER_MS),
             (0, 1, FRAMES_PER_MS),
         ] {
-            let mut playout = Playout::new(3, grace_ms, 3 * FRAMES_PER_MS).unwrap();
+            let mut playout = Playout::new(3, grace_ms, 3 * FRAMES_PER_MS, true).unwrap();
             let mut pcm = [0.25; FRAMES_PER_MS];
             assert_eq!(
                 playout
@@ -242,8 +247,32 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_speaker_drops_the_unconfirmed_rf_programme() {
+        let mut active = Playout::new(0, 0, 48, true).unwrap();
+        let mut speaker = Playout::new(0, 0, 48, false).unwrap();
+        let mut pcm = [0.25; 48];
+        let waiting = active.render(&mut pcm, true, false, true, true, Subaudible::NONE);
+        assert!(waiting.hold);
+        assert_eq!(pcm, [0.0; 48]);
+
+        active.update_from(&mut speaker);
+        pcm.fill(-0.25);
+        let live = active.render(&mut pcm, true, false, true, true, Subaudible::NONE);
+        assert!(!live.hold);
+        assert_eq!(pcm, [-0.25; 48]);
+
+        let mut radio = Playout::new(0, 0, 48, true).unwrap();
+        active.update_from(&mut radio);
+        let idle = active.render(&mut pcm, false, true, true, true, Subaudible::NONE);
+        assert!(!idle.hold);
+        let requested = active.render(&mut pcm, true, false, true, true, Subaudible::NONE);
+        assert!(requested.hold);
+        assert_eq!(pcm, [0.0; 48]);
+    }
+
+    #[test]
     fn warm_rekey_buffers_programme_until_physical_key() {
-        let mut playout = Playout::new(1, 10_000, FRAMES_PER_MS).unwrap();
+        let mut playout = Playout::new(1, 10_000, FRAMES_PER_MS, true).unwrap();
         let mut pcm = [0.25; FRAMES_PER_MS];
         playout.render(&mut pcm, true, true, true, true, Subaudible::NONE);
         pcm.fill(-0.25);
@@ -261,7 +290,7 @@ mod tests {
 
     #[test]
     fn canceled_key_does_not_replay_the_abandoned_programme() {
-        let mut playout = Playout::new(1, 0, 48).unwrap();
+        let mut playout = Playout::new(1, 0, 48, true).unwrap();
         let mut pcm = [0.25; 48];
         assert!(
             playout
@@ -292,7 +321,7 @@ mod tests {
 
     #[test]
     fn expired_prekey_wait_discards_audio_before_a_late_hardware_edge() {
-        let mut playout = Playout::new(1, 0, FRAMES_PER_MS).unwrap();
+        let mut playout = Playout::new(1, 0, FRAMES_PER_MS, true).unwrap();
         let mut pcm = [0.25; FRAMES_PER_MS];
         assert!(
             playout
@@ -317,7 +346,7 @@ mod tests {
 
     #[test]
     fn physical_key_loss_drops_delayed_audio_instead_of_replaying_on_rekey() {
-        let mut playout = Playout::new(1, 0, FRAMES_PER_MS).unwrap();
+        let mut playout = Playout::new(1, 0, FRAMES_PER_MS, true).unwrap();
         let mut pcm = [0.25; FRAMES_PER_MS];
         assert!(
             playout
@@ -338,7 +367,7 @@ mod tests {
 
     #[test]
     fn transmit_settle_delays_protected_samples_without_altering_them() {
-        let mut playout = Playout::new(60, 0, 480).unwrap();
+        let mut playout = Playout::new(60, 0, 480, true).unwrap();
         let protected =
             std::array::from_fn::<_, 480, _>(|i| if i % 2 == 0 { 0.875 } else { -0.875 });
         let mut output = Vec::new();
@@ -365,7 +394,7 @@ mod tests {
     #[test]
     fn playout_returns_to_nominal_after_recovering_settle_delay() {
         let block = 480;
-        let mut playout = Playout::new(750, 0, block).unwrap();
+        let mut playout = Playout::new(750, 0, block, true).unwrap();
         for _ in 0..75 {
             let mut pcm = [0.25; 480];
             assert_eq!(

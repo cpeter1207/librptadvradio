@@ -629,6 +629,10 @@ impl OutputRoute {
         }
     }
 
+    fn requires_ptt(self) -> bool {
+        !matches!(self, Self::Disabled | Self::Speaker)
+    }
+
     fn voice(self) -> bool {
         matches!(
             self,
@@ -1409,6 +1413,7 @@ pub(crate) unsafe extern "C" fn create(
         config.transmit.tx_settle_time_ms,
         config.tx_settle_grace_ms,
         tx_max,
+        output_a_route.requires_ptt() || output_b_route.requires_ptt(),
     ) {
         Ok(delay) => delay,
         Err(_) => return INVALID_ARGUMENT,
@@ -4662,11 +4667,15 @@ mod tests {
         }
 
         fn transmit(&self, keyed: bool) -> (c_int, [f32; 8], TransmitResult) {
+            self.transmit_ptt(keyed, keyed)
+        }
+
+        fn transmit_ptt(&self, key: bool, applied: bool) -> (c_int, [f32; 8], TransmitResult) {
             let mut output = [9.0; 8];
             let mut result = TransmitResult::default();
             let controls = TransmitInput {
-                external_ptt_request: u32::from(keyed),
-                physical_ptt_applied: u32::from(keyed),
+                external_ptt_request: u32::from(key),
+                physical_ptt_applied: u32::from(applied),
                 render_admitted: 1,
                 ..TransmitInput::default()
             };
@@ -4718,6 +4727,82 @@ mod tests {
             context: ptr::from_mut(ring).cast(),
             render_f32: Some(test_ring),
             warm: None,
+        }
+    }
+
+    fn zero_settle_tx(
+        ring: &mut TestRing,
+        a: u32,
+        b: u32,
+    ) -> impl FnMut(f32, bool, bool) -> (u32, [f32; 8]) + '_ {
+        let mut config = valid_config();
+        config.transmit.output_a_route = a;
+        config.transmit.output_b_route = b;
+        config.transmit.tx_settle_time_ms = 0;
+        config.tx_settle_grace_ms = 10_000;
+        ring.result.preserve_timing = 1;
+        let ports = SessionPorts {
+            program_ring: ring_port(ring),
+            ..Default::default()
+        };
+        let session = TestSession::prepared(&config, &ports);
+        let source = ports.program_ring.context.cast::<TestRing>();
+        move |sample, requested, physical| {
+            // SAFETY: the borrowed test ring outlives these serialized callbacks.
+            unsafe { (*source).sample = sample };
+            let (status, pcm, result) = session.transmit_ptt(requested, physical);
+            assert_eq!(status, OK);
+            (result.logical_ptt, pcm)
+        }
+    }
+
+    #[test]
+    fn zero_settle_waits_for_initial_and_warm_physical_key_without_losing_pcm() {
+        let mut ring = TestRing::default();
+        let mut render = zero_settle_tx(&mut ring, 1, 1);
+
+        for first in [0.25, -0.5] {
+            // The whole clip ends before the actuator reports keyed.
+            assert_eq!(render(first, true, false), (1, [0.0; 8]));
+            assert_eq!(render(0.0, false, false), (1, [0.0; 8]));
+            assert_eq!(render(0.0, false, true), (1, [first; 8]));
+
+            // Finish the normal tail, then report an actual physical unkey.
+            assert!((0..3_000).any(|_| {
+                let (keyed, pcm) = render(0.0, false, true);
+                assert_eq!(pcm, [0.0; 8]);
+                keyed == 0
+            }));
+            assert_eq!(render(0.0, false, false), (0, [0.0; 8]));
+        }
+    }
+
+    #[test]
+    fn zero_settle_speaker_only_plays_despite_unconfirmed_logical_key() {
+        for (a, b, expected) in [
+            (0, 0, [0.0, 0.0]),
+            (6, 0, [0.25, 0.0]),
+            (0, 6, [0.0, 0.25]),
+            (6, 6, [0.25, 0.25]),
+        ] {
+            let mut ring = TestRing::default();
+            let mut render = zero_settle_tx(&mut ring, a, b);
+            let (_, pcm) = render(0.25, true, false);
+            assert!(pcm.chunks_exact(2).all(|frame| frame == expected));
+        }
+    }
+
+    #[test]
+    fn zero_settle_mixed_speaker_does_not_bypass_rf_key_confirmation() {
+        for (a, b, rf) in [(6, 1, 1), (1, 6, 0)] {
+            let mut ring = TestRing::default();
+            let mut render = zero_settle_tx(&mut ring, a, b);
+            let (keyed, pcm) = render(-0.25, true, false);
+            assert_eq!(keyed, 1);
+            assert!(pcm.chunks_exact(2).all(|frame| frame[rf] == 0.0));
+            let (keyed, pcm) = render(0.0, false, true);
+            assert_eq!(keyed, 1);
+            assert!(pcm.chunks_exact(2).all(|frame| frame[rf] == -0.25));
         }
     }
 

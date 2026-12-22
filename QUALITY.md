@@ -1,10 +1,25 @@
 # Quality checks
 
 `make quality` runs formatting, strict Clippy and C smoke-source analysis,
-Doxygen, and warning-free Rustdoc. `make test` runs Rust and C ABI smoke
-tests. `make coverage` verifies 100% line and branch coverage for production
-Rust sources using the pinned coverage toolchain. `make ci` adds staged
-installation, Debian package, source archive, and unpacked-archive checks.
+ShellCheck, Doxygen and warning-free Rustdoc. `make test` runs the standalone
+Python, Rust and C ABI suites.
+
+Run `make platform-verify` once per native Debian 13 architecture.
+AMD64 runs the full instrumented Rust suite and requires 100% production
+line and branch coverage. ARM64 runs the ordinary Rust suite. Both run
+Python tests, the C ABI client, staged installation, Debian package checks
+and installation from the unpacked source archive. Only the nested Debian
+build uses `nocheck` after these suites pass. Independent Debian builds
+keep their default tests. `make ci` combines quality and platform verification.
+
+Follow with `make coverage` on AMD64 in the same workspace. It verifies
+the existing report, source and fixture identities, named Rust toolchain,
+C compiler and SDK bytes
+without running Cargo. Missing, changed or incomplete evidence fails.
+For a separate instrumented run use `make coverage-generate`. This replaces
+the prior report. The three Rust files included exclusively by the existing
+test modules need no production counters. The verifier checks any counters
+reported for them and records their source bytes.
 
 The optional `make container-coverage` target rebuilds a labeled, disposable
 Debian 13 quality container and removes project-owned stale test containers on
